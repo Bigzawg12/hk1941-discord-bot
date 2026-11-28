@@ -53,6 +53,7 @@ import {
   icon,
   layout,
   pageHead,
+  publicLayout,
   select,
   STYLE,
   utc,
@@ -61,6 +62,7 @@ import {
 } from './html.js';
 import { AccessStore, checkAccess, isPerm, PERM_HINT, PERM_KEYS, PERMS, permsFor, permsNeeded, type AccessCheck, type AccessSettings, type Perm, type PersonAccess, type RoleDef } from './access.js';
 import { discordMarkdown } from './markdown.js';
+import { isInvite, parseHosts, PublicSiteStore, requestHost, type PublicSiteSettings } from './publicSite.js';
 import { describeResult } from '../bridge/client.js';
 import type { StoredAudit } from '../discord/audit.js';
 import type { GameEvent } from '../roblox/globalData.js';
@@ -89,6 +91,8 @@ export interface DashboardDeps {
   scanWaitMs?: number;
   /** who may use the dashboard (null = memory only, for tests); default DATA_DIR/dashboard-access.json */
   accessFile?: string | null;
+  /** the public page's settings (null = memory only, for tests); default DATA_DIR/public-site.json */
+  publicSiteFile?: string | null;
 }
 
 interface Req {
@@ -127,7 +131,7 @@ const startedAt = Date.now();
 /** Game log: read the game again when the page is opened and the copy is older than this. */
 const GAME_LOG_FRESH_MS = 60_000;
 /** Pages a sign-in may return to (never /favicon.ico and the like). */
-const RETURNABLE = /^\/(approvals|promotions|members(\/\d{1,19})?|groups(\/\d{1,15})?|game-log|servers(\/\d{15,25})?|panels(\/new|\/\d{15,25})?|links|access(\/(role|person)\/[a-z0-9-]{1,40})?|audit|events|trainings|military-police)?$/;
+const RETURNABLE = /^\/(approvals|promotions|members(\/\d{1,19})?|groups(\/\d{1,15})?|game-log|servers(\/\d{15,25})?|panels(\/new|\/\d{15,25})?|links|access(\/(role|person)\/[a-z0-9-]{1,40})?|audit|events|trainings|military-police|me|site)?$/;
 
 function readBody(req: IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -210,6 +214,7 @@ export function createDashboard(deps: DashboardDeps) {
     fetch: deps.fetch ?? ((i, init) => fetch(i, init)),
   });
   const accessStore = new AccessStore(deps.accessFile === undefined ? join(services.config.dataDir, 'dashboard-access.json') : deps.accessFile);
+  const publicSite = new PublicSiteStore(deps.publicSiteFile === undefined ? join(services.config.dataDir, 'public-site.json') : deps.publicSiteFile);
   /** Rank changes from the dashboard: owners aren't limited, everyone else only below their own army rank. */
   const has = (r: Req, perm: Perm) => !!r.access?.perms?.includes(perm);
   const isOwner = (r: Req) => !!r.access?.owner;
@@ -353,7 +358,7 @@ export function createDashboard(deps: DashboardDeps) {
     const approvals = has(r, 'discord') ? (await myPending(r)).length : 0;
     const requests = has(r, 'rank.approve') ? (await services.promotionRequests.list({ status: 'pending' })).filter((q) => canSee(r, q.groupId)).length : 0;
     const hide = canSee(r, services.config.roblox.armyGroupId) ? [] : ['promotions'];
-    return layout({ ...opts, site: cfg.publicUrl, session: r.session, counts: { approvals, requests }, path: r.url.pathname + r.url.search, perms: r.access?.perms ?? [], roleName: r.access?.roleName, hide });
+    return layout({ ...opts, site: cfg.publicUrl, session: r.session, counts: { approvals, requests }, path: r.url.pathname + r.url.search, perms: r.access?.perms ?? [], roleName: r.access?.perms?.includes('view') ? r.access.roleName : 'Member', me: !!r.access?.robloxId, hide });
   }
 
   /** Discord name and avatar; fetches at most `budget.n` users that aren't cached yet. */
@@ -1447,21 +1452,9 @@ export function createDashboard(deps: DashboardDeps) {
       return page(r, { title: user.name, nav: 'members', body: html`${head}${promoShown}${divisionsCard}${card('Service record', empty('No service record', 'They have never played Hong Kong 1941, or their record could not be read.'))}` });
     }
 
-    const pts = computePoints(d);
-    const actv = await services.activity.person(id);
-    const s = d.service;
-    const medals = Object.entries(d.medals.a).map(([mid, a]) => ({ m: MEDAL_BY_ID.get(mid), mid, a })).sort((x, y) => (x.m ? 0 : 1) - (y.m ? 0 : 1));
-    const quals = Object.entries(d.medals.q).map(([cid, q]) => ({ c: CERT_BY_ID.get(cid), cid, q }));
+    const { pts, stats, medalsCard, pointsCard, serviceCard, trainingCard, adjustCard } = await recordCards(id, d, true);
+    void pts;
     const arrests = d.mp.arrests.slice(0, 15);
-
-    const stats = html`<div class="stats">
-      <div class="stat"><span class="stat-n">${pts.total}</span><span class="stat-l">points</span></div>
-      <a class="stat" href="/trainings?member=${id}"><span class="stat-n">${d.training.attended}</span><span class="stat-l">trainings</span></a>
-      <div class="stat"><span class="stat-n">${hours(s.deployedTime)}</span><span class="stat-l">in the field</span></div>
-      <div class="stat"><span class="stat-n">${hours(s.playtime)}</span><span class="stat-l">played</span></div>
-      <div class="stat"><span class="stat-n">${Object.keys(d.medals.a).length}</span><span class="stat-l">medals</span></div>
-    </div>`;
-
     const discipline = card(
       'Discipline',
       html`<dl class="meta">
@@ -1484,6 +1477,34 @@ export function createDashboard(deps: DashboardDeps) {
           : html`<p class="muted">No staff commands in the game log name them.</p>`
       }`,
     );
+
+    return page(r, {
+      title: user.name,
+      nav: 'members',
+      body: html`${head}${stats}
+      <div class="grid-2">
+        <div class="stack">${promoShown}${divisionsCard}${discipline}${trainingCard}</div>
+        <div class="stack">${medalsCard}${pointsCard}${serviceCard}${adjustCard}</div>
+      </div>`,
+    });
+  }
+
+  /** The parts of a service record both the member page and "My service record" show. */
+  async function recordCards(id: number, d: NonNullable<Awaited<ReturnType<typeof services.profiles.get>>>['data'], links: boolean) {
+    const date = (sec?: number) => (sec ? new Date(sec * 1000).toISOString().slice(0, 10) : '–');
+    const pts = computePoints(d);
+    const actv = await services.activity.person(id);
+    const s = d.service;
+    const medals = Object.entries(d.medals.a).map(([mid, a]) => ({ m: MEDAL_BY_ID.get(mid), mid, a })).sort((x, y) => (x.m ? 0 : 1) - (y.m ? 0 : 1));
+    const quals = Object.entries(d.medals.q).map(([cid, q]) => ({ c: CERT_BY_ID.get(cid), cid, q }));
+
+    const stats = html`<div class="stats">
+      <div class="stat"><span class="stat-n">${pts.total}</span><span class="stat-l">points</span></div>
+      ${links ? html`<a class="stat" href="/trainings?member=${id}"><span class="stat-n">${d.training.attended}</span><span class="stat-l">trainings</span></a>` : html`<div class="stat"><span class="stat-n">${d.training.attended}</span><span class="stat-l">trainings</span></div>`}
+      <div class="stat"><span class="stat-n">${hours(s.deployedTime)}</span><span class="stat-l">in the field</span></div>
+      <div class="stat"><span class="stat-n">${hours(s.playtime)}</span><span class="stat-l">played</span></div>
+      <div class="stat"><span class="stat-n">${Object.keys(d.medals.a).length}</span><span class="stat-l">medals</span></div>
+    </div>`;
 
     const medalsCard = card(
       'Medals and qualifications',
@@ -1527,15 +1548,7 @@ export function createDashboard(deps: DashboardDeps) {
         )
       : '';
 
-    return page(r, {
-      title: user.name,
-      nav: 'members',
-      body: html`${head}${stats}
-      <div class="grid-2">
-        <div class="stack">${promoShown}${divisionsCard}${discipline}${trainingCard}</div>
-        <div class="stack">${medalsCard}${pointsCard}${serviceCard}${adjustCard}</div>
-      </div>`,
-    });
+    return { pts, stats, medalsCard, pointsCard, serviceCard, trainingCard, adjustCard };
   }
 
   /** Their rank in each division, with a form to change it. Empty when there are no divisions. */
@@ -3082,6 +3095,12 @@ export function createDashboard(deps: DashboardDeps) {
         <p class="hint">Give someone a role regardless of their rank, allow or take away single permissions, limit which groups they see, or block them.</p>`,
       )}
       ${card(
+        'Members',
+        html`<form method="post" action="/access">${csrfField(r.session)}<input type="hidden" name="action" value="members">
+          <label class="check"><input type="checkbox" name="memberRecords" value="1"${settings.memberRecords !== false ? new Html(' checked') : ''}> Any member with a linked Roblox account can sign in to see their own service record (My service record), and nothing else</label>
+          <div class="btn-row"><button class="secondary">Save</button></div></form>`,
+      )}
+      ${card(
         'Group limits',
         html`<form method="post" action="/access">${csrfField(r.session)}<input type="hidden" name="action" value="scope">
           <label class="check"><input type="checkbox" name="scopeByMembership" value="1"${settings.scopeByMembership ? new Html(' checked') : ''}> People without “See every group” only see the groups they’re a member of on Roblox (unless their own list says otherwise)</label>
@@ -3110,6 +3129,13 @@ export function createDashboard(deps: DashboardDeps) {
       if (!/^\d{15,25}$/.test(id)) throw new UserFacingError('That isn’t a Discord user ID.');
       if (cfg.adminIds.includes(id)) throw new UserFacingError('That’s an owner; owners are set on the server (DASHBOARD_ADMIN_IDS).');
       return `/access/person/${id}`;
+    }
+    if (f.action === 'members') {
+      settings.memberRecords = f.memberRecords === '1' ? undefined : false;
+      await accessStore.set(settings);
+      await audit(r, 'Dashboard member sign-in changed', settings.memberRecords === false ? 'Off' : 'On');
+      flash(r.session, 'ok', settings.memberRecords === false ? 'Saved. Members without dashboard access can’t sign in now (within a few minutes for anyone signed in).' : 'Saved. Members can sign in to see their own record.');
+      return '/access';
     }
     if (f.action === 'scope') {
       settings.scopeByMembership = f.scopeByMembership === '1' || undefined;
@@ -3286,13 +3312,274 @@ export function createDashboard(deps: DashboardDeps) {
     return `/access/person/${id}`;
   }
 
+  // ---------- my service record (any linked member) ----------
+
+  async function myRecordPage(r: Req): Promise<string> {
+    const id = r.access?.robloxId;
+    if (!id) {
+      return page(r, {
+        title: 'My service record',
+        nav: 'me',
+        body: html`${pageHead('My service record')}${card(null, empty('No linked Roblox account', 'Link one with /verify in our Discord, then sign out and back in.'))}`,
+      });
+    }
+    const army = services.config.roblox.armyGroupId;
+    const [user, rank, roles, profile, ban, heads, history, staff, theirs, apps, views] = await Promise.all([
+      services.users.getById(id).catch(() => null),
+      services.groups.rankIn(army, id).catch(() => null),
+      services.groups.listRoles(army).catch(() => [] as GroupRole[]),
+      services.profiles.get(id).catch(() => null),
+      services.global.ban(id).catch(() => null),
+      services.users.headshots([id]).catch(() => new Map<number, string>()),
+      services.promotionLog.list(id),
+      services.global.staff().catch(() => ({}) as Record<string, { tier?: number }>),
+      services.groups.userRanks(id).catch(() => []),
+      services.applications.list({ robloxId: id }),
+      groupViews(),
+    ]);
+    const name = user?.name ?? r.access?.robloxName ?? String(id);
+    const d = profile?.data;
+    const nowSec = now() / 1000;
+    const st = d && rank ? standing(d, rank.rank) : null;
+    const staffTier = staff[String(id)]?.tier;
+    const banned = ban && (ban.untilT === 0 || ban.untilT > nowSec);
+    const date = (sec?: number) => (sec ? new Date(sec * 1000).toISOString().slice(0, 10) : '–');
+
+    const head = html`<header class="page-head member-head">
+      <div class="server-top">${heads.get(id) ? html`<img class="member-img" src="${heads.get(id)}" alt="" width="72" height="72">` : html`<span class="server-ph">${initials(name)}</span>`}
+        <div><h1>${name}</h1><p class="sub">${rank?.rank ? html`<b>${rank.roleName}</b>` : 'Not in the army group yet'}${staffTier ? html` · ${badge(`Staff · ${TIER_NAMES[staffTier as StaffTier] ?? staffTier}`, 'info')}` : ''}${banned ? html` · ${badge('Banned', 'bad')}` : ''}${d && d.mp.jailLeft > 0 ? html` · ${badge('In jail', 'warn')}` : ''}</p>
+        <p class="sub">Your own record, as the game and the bot have it. Only you and staff can see it.</p></div>
+      </div></header>`;
+
+    const nextCard = card(
+      'Next rank',
+      st?.next
+        ? html`<div class="progress-grid">
+            <div><span class="label">Next on the ladder</span><b>${st.next.next}</b> ${st.eligible ? badge('Ready', 'ok') : badge(`${Math.round(progressOf({ points: st.points, trainings: st.next.haveTrainings, next: st.next }) * 100)}%`, 'muted')}</div>
+            <div><span class="label">Points</span>${bar(st.points, st.next.points)}</div>
+            <div><span class="label">Trainings</span>${bar(st.next.haveTrainings, st.next.trainings)}</div>
+          </div>
+          <p class="next-need">${
+            st.eligible
+              ? 'You meet the requirements. An officer can put you forward for promotion.'
+              : [
+                  st.points < st.next.points ? `${st.next.points - st.points} more points` : '',
+                  st.next.haveTrainings < st.next.trainings ? `${st.next.trainings - st.next.haveTrainings} more training${st.next.trainings - st.next.haveTrainings === 1 ? '' : 's'}` : '',
+                ]
+                  .filter(Boolean)
+                  .join(' and ') + ` to reach ${st.next.next}.`
+          }</p>`
+        : html`<p class="muted">${rank?.rank ? 'You’re past the points ladder: officer ranks are by selection.' : 'Join the army group on Roblox to start on the ladder.'}${!d ? ' Play once to start your service record.' : ''}</p>`,
+    );
+
+    const divisions = views
+      .filter((g) => !g.isArmy)
+      .map((g) => ({ g, mine: theirs.find((x) => x.groupId === g.groupId) }))
+      .filter((x) => x.mine && x.mine.rank > 0);
+    const divisionsCard = divisions.length
+      ? card('Divisions', html`<ul class="list">${divisions.map((x) => html`<li><span class="grow"><b>${x.g.name}</b></span><span class="muted">${x.mine!.roleName}</span></li>`)}</ul>`)
+      : '';
+
+    const rankHistory = history.length
+      ? card('Rank changes', html`<ul class="list compact">${history.slice(0, 15).map((e) => html`<li><span class="grow">${e.from} → <b>${e.to}</b></span><span class="muted nowrap">${date(e.t / 1000)}</span></li>`)}</ul>`)
+      : '';
+
+    const appsCard = apps.length
+      ? card(
+          'Applications',
+          html`<ul class="list compact">${apps.slice(0, 10).map(
+            (a) => html`<li><span class="grow"><b>${a.groupName}</b>${a.note && a.status !== 'pending' ? html`<br><small class="muted">${a.note}</small>` : ''}</span>
+              <span class="nowrap">${badge(({ pending: 'Waiting', accepted: 'Accepted', rejected: 'Not accepted' } as const)[a.status], ({ pending: 'muted', accepted: 'ok', rejected: 'bad' } as const)[a.status])} <small class="muted">${date(a.createdAt / 1000)}</small></span></li>`,
+          )}</ul>`,
+        )
+      : '';
+
+    if (!d) {
+      return page(r, { title: 'My service record', nav: 'me', body: html`${head}${nextCard}${divisionsCard}${appsCard}${rankHistory}` });
+    }
+
+    const { stats, medalsCard, pointsCard, serviceCard, trainingCard, adjustCard } = await recordCards(id, d, has(r, 'view'));
+    const arrests = d.mp.arrests.slice(0, 10);
+    const discipline =
+      banned || d.mp.jailLeft > 0 || arrests.length
+        ? card(
+            'Discipline',
+            html`<dl class="meta">
+              ${banned ? html`<dt>Ban</dt><dd>${badge(ban!.untilT === 0 ? 'Permanent' : `Until ${utc(ban!.untilT * 1000)}`, 'bad')} ${ban!.reason ?? ''}</dd>` : ''}
+              ${d.mp.jailLeft > 0 ? html`<dt>Jail</dt><dd>${badge(`${Math.ceil(d.mp.jailLeft / 60)} min left`, 'warn')} ${d.mp.jailCharges}</dd>` : ''}
+              <dt>Arrests</dt><dd>${d.mp.arrests.length}</dd>
+            </dl>
+            ${arrests.length ? html`<ul class="list compact">${arrests.map((a) => html`<li><span class="grow">${(a.charges ?? []).join(', ') || 'Arrest'}</span><span class="muted nowrap">${a.minutes ? `${a.minutes} min · ` : ''}${date(a.t)}</span></li>`)}</ul>` : ''}`,
+          )
+        : '';
+
+    return page(r, {
+      title: 'My service record',
+      nav: 'me',
+      body: html`${head}${stats}
+      <div class="grid-2">
+        <div class="stack">${nextCard}${divisionsCard}${trainingCard}${appsCard}${discipline}</div>
+        <div class="stack">${medalsCard}${pointsCard}${serviceCard}${adjustCard}${rankHistory}</div>
+      </div>`,
+    });
+  }
+
+  // ---------- the public page ----------
+
+  /** Rendered public page, kept a few minutes so visitors don't each cost Roblox calls. */
+  const publicCache = new TtlCache<string, string>(5 * 60_000, 4, deps.now);
+
+  async function publicPage(settings: PublicSiteSettings): Promise<string> {
+    const hit = publicCache.get('page');
+    if (hit) return hit;
+    const army = services.config.roblox.armyGroupId;
+    const [views, roles, events, apps] = await Promise.all([
+      groupViews(),
+      settings.showRanks ? services.groups.listRoles(army).catch(() => [] as GroupRole[]) : Promise.resolve([] as GroupRole[]),
+      settings.showEvents ? services.global.events().catch(() => [] as GameEvent[]) : Promise.resolve([] as GameEvent[]),
+      services.divisions.list(),
+    ]);
+    const armyView = views.find((g) => g.isArmy);
+    const divisions = settings.showDivisions ? views.filter((g) => !g.isArmy) : [];
+    const appsOpen = new Set(apps.filter((e) => e.applications?.open).map((e) => e.groupId));
+    const upcoming = events.filter((e) => e.start * 1000 > now() - 3600_000).sort((a, b) => a.start - b.start).slice(0, 6);
+    const ranks = assignable(roles).sort((a, b) => b.rank - a.rank);
+    const paragraphs = settings.intro.split(/\n\s*\n/).map((x) => x.trim()).filter(Boolean);
+    const total = armyView?.info?.memberCount;
+    const description = (paragraphs[0] ?? settings.title).slice(0, 200);
+    const external = (href: string, label: string, cls = 'secondary') => html`<a class="btn ${cls}" href="${href}" target="_blank" rel="noreferrer noopener">${label}</a>`;
+
+    const body = html`<header class="pub-top"><div class="pub-wrap">
+        <a class="pub-brand" href="/">${LOGO ? html`<img src="/static/logo.png" alt="" width="28" height="28">` : ''}<span>${settings.title}</span></a>
+        <a class="btn sm ghost" href="${cfg.publicUrl}/login">Staff sign in</a>
+      </div></header>
+      <section class="pub-hero"><div class="pub-wrap">
+        <div>
+          <h1>${settings.title}</h1>
+          <p class="pub-kicker">${armyView?.name ?? 'Roblox group'}</p>
+          ${paragraphs.map((p) => html`<p class="pub-intro">${p}</p>`)}
+          <div class="btn-row">
+            ${external(robloxGroupUrl(army), 'Join the group', '')}
+            ${settings.discordInvite ? external(settings.discordInvite, 'Join our Discord') : ''}
+          </div>
+        </div>
+        ${LOGO ? html`<img class="pub-crest" src="/static/logo.png" alt="">` : ''}
+      </div></section>
+      <div class="pub-wrap"><div class="pub-facts">
+        ${total ? html`<div class="pub-fact"><b>${total.toLocaleString('en-US')}</b><span>members</span></div>` : ''}
+        ${divisions.length ? html`<div class="pub-fact"><b>${divisions.length}</b><span>division${divisions.length === 1 ? '' : 's'}</span></div>` : ''}
+        ${ranks.length ? html`<div class="pub-fact"><b>${ranks.length}</b><span>ranks to earn</span></div>` : ''}
+        ${settings.showEvents ? html`<div class="pub-fact"><b>${upcoming.length}</b><span>upcoming event${upcoming.length === 1 ? '' : 's'}</span></div>` : ''}
+      </div></div>
+      ${
+        settings.showEvents
+          ? html`<section class="pub-section"><div class="pub-wrap">
+          <h2>Upcoming events</h2><p class="pub-lead">Times are in UTC.</p>
+          ${
+            upcoming.length
+              ? html`<ul class="pub-events">${upcoming.map((e) => html`<li><span class="when"><b>${fmtTime(e.start)} UTC</b><small>${fmtDay(e.start)}</small></span><span class="what"><b>${e.title}</b><small>${e.detail ? `${e.detail} · ` : ''}hosted by ${e.host}</small></span></li>`)}</ul>`
+              : html`<p class="muted">Nothing scheduled right now. Join the Discord to hear about the next one.</p>`
+          }
+        </div></section>`
+          : ''
+      }
+      ${
+        divisions.length
+          ? html`<section class="pub-section"><div class="pub-wrap">
+          <h2>Divisions</h2><p class="pub-lead">Specialist units you can apply to once you’ve joined.</p>
+          <div class="pub-divs">${divisions.map(
+            (g) => html`<div class="pub-div">${groupIcon(g, 48)}<div><b>${g.name}</b><small>${g.info?.memberCount ? `${g.info.memberCount.toLocaleString('en-US')} members` : 'Division'}${appsOpen.has(g.groupId) ? ' · taking applications (/apply in Discord)' : ''}</small>
+              ${external(robloxGroupUrl(g.groupId), 'View group')}</div></div>`,
+          )}</div>
+        </div></section>`
+          : ''
+      }
+      ${
+        ranks.length
+          ? html`<section class="pub-section"><div class="pub-wrap">
+          <h2>Ranks</h2><p class="pub-lead">Earn points by playing, training and taking part in events to move up.</p>
+          <ul class="pub-ranks">${ranks.map((x) => html`<li>${x.name}${x.memberCount ? html`<span>${x.memberCount.toLocaleString('en-US')}</span>` : ''}</li>`)}</ul>
+        </div></section>`
+          : ''
+      }
+      <footer class="pub-foot"><div class="pub-wrap"><span>${settings.title} is a fan-made Roblox group and isn’t affiliated with Roblox Corporation.</span><a href="${cfg.publicUrl}/login">Staff sign in</a></div></footer>`;
+
+    const out = publicLayout({ title: settings.title, description, site: settings.hosts[0] ? `https://${settings.hosts[0]}` : cfg.publicUrl, body });
+    publicCache.set('page', out);
+    return out;
+  }
+
+  async function sitePage(r: Req): Promise<string> {
+    const st = await publicSite.get();
+    const dashHost = new URL(cfg.publicUrl).hostname;
+    const check = (name: string, on: boolean, label: string) => html`<label class="check"><input type="checkbox" name="${name}" value="1"${on ? new Html(' checked') : ''}> ${label}</label>`;
+    return page(r, {
+      title: 'Public page',
+      nav: 'site',
+      body: html`${pageHead('Public page', 'What visitors see at the group’s own address, without signing in: who you are, upcoming events, divisions and ranks, with links to join.', st.enabled ? html`<a class="btn secondary" href="/welcome" target="_blank" rel="noopener">Preview</a>` : undefined)}
+      <form method="post" action="/site">${csrfField(r.session)}
+      ${card(
+        'Address',
+        html`${check('enabled', st.enabled, 'Show the public page')}
+        ${field('Addresses that show it', 'hosts', html`<input id="hosts" name="hosts" value="${st.hosts.join(', ')}" placeholder="1940canada.com, www.1940canada.com">`, `Separate several with commas. They need to point at the bot too: in Cloudflare, add a route on the same tunnel for each, to http://localhost:8080. The dashboard stays at ${dashHost}. While it’s on, the page is also at /welcome here.`)}`,
+      )}
+      ${card(
+        'Text and links',
+        html`<div class="fields">
+          ${field('Title', 'title', html`<input id="title" name="title" maxlength="60" required value="${st.title}">`)}
+          ${field('Discord invite (optional)', 'discordInvite', html`<input id="discordInvite" name="discordInvite" value="${st.discordInvite ?? ''}" placeholder="https://discord.gg/…">`, 'Use an invite that doesn’t expire.')}
+        </div>
+        ${field('Introduction', 'intro', html`<textarea id="intro" name="intro" rows="6" maxlength="1500">${st.intro}</textarea>`, 'Leave a blank line between paragraphs. The first one is also what link previews show.')}`,
+      )}
+      ${card(
+        'Sections',
+        html`${check('showEvents', st.showEvents, 'Upcoming events (titles, times and hosts from the game)')}
+        ${check('showDivisions', st.showDivisions, 'Divisions, and which are taking applications')}
+        ${check('showRanks', st.showRanks, 'Ranks of the army group, with how many hold each')}`,
+      )}
+      <div class="btn-row"><button>Save</button></div>
+      ${st.updatedBy ? html`<p class="hint">Last changed by ${st.updatedBy}, ${ago(now() - (st.updatedAt ?? now()))}.</p>` : ''}
+      </form>`,
+    });
+  }
+
+  async function siteAction(r: Req): Promise<string> {
+    const f = r.form;
+    const st = await publicSite.get();
+    const { hosts, bad } = parseHosts(f.hosts ?? '');
+    if (bad.length) throw new UserFacingError(`${bad[0]} isn’t an address like 1940canada.com.`);
+    const dashHost = new URL(cfg.publicUrl).hostname;
+    if (hosts.includes(dashHost)) throw new UserFacingError(`${dashHost} is the dashboard’s address. Use a different one for the public page.`);
+    const invite = (f.discordInvite ?? '').trim();
+    if (invite && !isInvite(invite)) throw new UserFacingError('The Discord invite should look like https://discord.gg/abc123.');
+    const title = (f.title ?? '').trim().slice(0, 60);
+    if (!title) throw new UserFacingError('Give the page a title.');
+    const next: PublicSiteSettings = {
+      enabled: f.enabled === '1',
+      hosts,
+      title,
+      intro: (f.intro ?? '').replace(/\r\n/g, '\n').trim().slice(0, 1500),
+      discordInvite: invite || undefined,
+      showEvents: f.showEvents === '1',
+      showDivisions: f.showDivisions === '1',
+      showRanks: f.showRanks === '1',
+      updatedBy: r.session.user!.globalName ?? r.session.user!.username,
+      updatedAt: now(),
+    };
+    await publicSite.set(next);
+    publicCache.clear();
+    await audit(r, 'Public page changed', `${next.enabled ? 'On' : 'Off'}${hosts.length ? ` at ${hosts.join(', ')}` : ''}${st.title !== title ? `; title “${title}”` : ''}`);
+    flash(r.session, 'ok', 'Saved.');
+    return '/site';
+  }
+
   // ---------- routing ----------
 
   async function route(r: Req): Promise<string | Redirect | Raw> {
     const path = r.url.pathname;
     const s = r.session;
 
-    if (path === '/login') return s.user && s.access?.perms?.includes('view') ? new Redirect('/') : loginPage(s);
+    if (path === '/login') return s.user && (s.access?.perms?.includes('view') || s.access?.records) ? new Redirect('/') : loginPage(s);
     if (path === '/auth/discord' && r.method === 'GET') {
       const state = randomState();
       s.oauth = { state, next: s.oauth?.next };
@@ -3309,6 +3596,7 @@ export function createDashboard(deps: DashboardDeps) {
       const user = await oauth.finish(code);
       const check = await checkAccess(services, accessStore, user.id, cfg.adminIds);
       if (!check.perms.includes('view')) {
+        if (check.records) throw new SignedIn(user, '/me', { ...check, at: now() });
         services.logger.warn({ user: user.id, why: check.why }, 'dashboard sign-in refused');
         return loginPage(s, check.why);
       }
@@ -3322,10 +3610,30 @@ export function createDashboard(deps: DashboardDeps) {
       return new Redirect('/login');
     }
     r.access = await accessOf(s);
-    if (!r.access.perms?.includes('view')) throw new SignedOut(r.access.why);
+    if (path === '/me' && r.method === 'GET' && (r.access.perms?.includes('view') || r.access.records)) return myRecordPage(r);
+    if (!r.access.perms?.includes('view')) {
+      // members without dashboard access only get their own record
+      if (!r.access.records) throw new SignedOut(r.access.why);
+      if (r.method === 'POST' && path === '/theme') {
+        s.theme = r.form.theme === 'light' ? 'light' : undefined;
+        return new Redirect('/me');
+      }
+      if (path === '/') return new Redirect('/me');
+      throw new Forbidden('Your account can see its own service record (My service record). The rest of the dashboard is for staff.');
+    }
     const need = permsNeeded(r.method, path, r.form.action);
     if (!need.some((p) => has(r, p))) throw new Forbidden();
     if (path === '/access' || path.startsWith('/access/')) return accessRoute(r);
+    if (path === '/site') {
+      if (r.method !== 'POST') return sitePage(r);
+      try {
+        return new Redirect(await siteAction(r));
+      } catch (err) {
+        if (!(err instanceof UserFacingError)) throw err;
+        flash(s, 'bad', err.message);
+        return new Redirect('/site');
+      }
+    }
 
     if (r.method === 'POST' && path === '/theme') {
       s.theme = r.form.theme === 'light' ? 'light' : undefined;
@@ -3426,6 +3734,35 @@ export function createDashboard(deps: DashboardDeps) {
       res.writeHead(200, { ...headers, 'content-type': 'text/plain' });
       res.end('ok');
       return;
+    }
+    // the public page: at its own addresses, and at /welcome
+    {
+      const site = await publicSite.get().catch(() => null);
+      const onHost = !!site?.enabled && site.hosts.includes(requestHost(req.headers));
+      if (site?.enabled && (onHost || url.pathname === '/welcome')) {
+        const method = (req.method ?? 'GET').toUpperCase();
+        if (onHost && url.pathname !== '/' && url.pathname !== '/welcome') {
+          // the public address only has the one page; send anything else to it (or to the dashboard for sign-in)
+          res.writeHead(302, { ...headers, location: /^\/(login|auth\/)/.test(url.pathname) ? `${cfg.publicUrl}${url.pathname}${url.search}` : '/' });
+          res.end();
+          return;
+        }
+        if (method !== 'GET' && method !== 'HEAD') {
+          res.writeHead(405, { ...headers, allow: 'GET' });
+          res.end();
+          return;
+        }
+        try {
+          const body = await publicPage(site);
+          res.writeHead(200, { ...headers, 'content-type': 'text/html; charset=utf-8', 'cache-control': 'public, max-age=300' });
+          res.end(method === 'HEAD' ? undefined : body);
+        } catch (err) {
+          services.logger.error({ err }, 'public page failed');
+          res.writeHead(500, { ...headers, 'content-type': 'text/plain' });
+          res.end('Something went wrong. Try again in a minute.');
+        }
+        return;
+      }
     }
     const cookies: string[] = [];
     let { session, setCookie } = sessions.fromCookie(req.headers.cookie);

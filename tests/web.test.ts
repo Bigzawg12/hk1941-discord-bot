@@ -54,7 +54,7 @@ async function start(who = { id: ADMIN }) {
   const fc = fakeClient();
   const { guild } = fakeGuild();
   fc.client.guilds.cache.set(IDS.guild, guild);
-  const dash = createDashboard({ services, client: () => fc.client as never, fetch: discordFetch(who) as never, gameLogPollMs: 0 });
+  const dash = createDashboard({ services, client: () => fc.client as never, fetch: discordFetch(who) as never, gameLogPollMs: 0, publicSiteFile: null });
   open.push(dash);
   const port = await dash.listen(0, '127.0.0.1');
   const base = `http://127.0.0.1:${port}`;

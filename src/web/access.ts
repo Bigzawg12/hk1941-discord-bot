@@ -29,6 +29,7 @@ export const PERMS = [
   ['groups', 'Add groups and change their settings (and change ranks in every group)'],
   ['discord', 'Posts, panels, Discord servers, rank binds and linked accounts'],
   ['audit', 'See the audit log'],
+  ['site', 'Edit the public page'],
   ['access', 'Change who has access, roles and permissions'],
 ] as const;
 export type Perm = (typeof PERMS)[number][0];
@@ -75,6 +76,8 @@ export interface AccessSettings {
   people: Record<string, PersonAccess>;
   /** people without "see every group" or their own list only see the groups they're a member of */
   scopeByMembership?: boolean;
+  /** false = only people with dashboard access can sign in; otherwise any linked member can, to see their own record */
+  memberRecords?: boolean;
 }
 
 export const DEFAULT_ROLES: RoleDef[] = [
@@ -83,7 +86,7 @@ export const DEFAULT_ROLES: RoleDef[] = [
     name: 'Admin',
     builtIn: true,
     priority: 30,
-    perms: ['view', 'groups.all', 'rank.request', 'rank.change', 'rank.approve', 'rank.bulk', 'applications', 'events', 'points', 'groups', 'discord', 'audit'],
+    perms: ['view', 'groups.all', 'rank.request', 'rank.change', 'rank.approve', 'rank.bulk', 'applications', 'events', 'points', 'groups', 'discord', 'audit', 'site'],
   },
   { id: 'officer', name: 'Officer', builtIn: true, priority: 20, perms: ['view', 'rank.request', 'events'] },
   { id: 'viewer', name: 'Viewer', builtIn: true, priority: 10, perms: ['view'] },
@@ -102,7 +105,7 @@ export function upgradeSettings(raw: unknown): AccessSettings {
   if (r.version === 2 && Array.isArray(r.roles)) {
     const roles = r.roles.filter((x) => x && typeof x.id === 'string').map((x) => ({ ...x, perms: (x.perms ?? []).filter(isPerm) }));
     for (const def of DEFAULT_ROLES) if (!roles.some((x) => x.id === def.id)) roles.push(structuredClone(def));
-    return { version: 2, roles, people: r.people ?? {}, scopeByMembership: r.scopeByMembership };
+    return { version: 2, roles, people: r.people ?? {}, scopeByMembership: r.scopeByMembership, memberRecords: r.memberRecords };
   }
   const roles = structuredClone(DEFAULT_ROLES);
   for (const role of roles) {
@@ -166,6 +169,10 @@ export interface AccessCheck {
   staffTier?: number;
   /** the only groups they may see; null/undefined = every group */
   scope?: number[] | null;
+  /** blocked by hand on the Access page */
+  blocked?: boolean;
+  /** without dashboard access, but may sign in to see their own service record */
+  records?: boolean;
 }
 
 const NONE = (why: string, base: Partial<AccessCheck> = {}): AccessCheck => ({ ...base, role: 'none', roleName: 'No access', perms: [], owner: false, why });
@@ -173,9 +180,12 @@ const NONE = (why: string, base: Partial<AccessCheck> = {}): AccessCheck => ({ .
 /** Their role and permissions, plus which groups they may see. */
 export async function checkAccess(services: Services, access: AccessStore, discordId: string, ownerIds: string[]): Promise<AccessCheck> {
   const check = await checkRole(services, access, discordId, ownerIds);
-  if (!check.perms.includes('view')) return NONE(check.why, { robloxId: check.robloxId, robloxName: check.robloxName, armyRank: check.armyRank, staffTier: check.staffTier });
-  if (check.owner || check.perms.includes('groups.all')) return { ...check, scope: null };
   const settings = await access.get();
+  if (!check.perms.includes('view')) {
+    const records = !!check.robloxId && !check.blocked && settings.memberRecords !== false;
+    return NONE(check.why, { robloxId: check.robloxId, robloxName: check.robloxName, armyRank: check.armyRank, staffTier: check.staffTier, blocked: check.blocked, records });
+  }
+  if (check.owner || check.perms.includes('groups.all')) return { ...check, scope: null };
   const person = settings.people[discordId];
   if (person?.scope?.length) return { ...check, scope: person.scope };
   if (settings.scopeByMembership && check.robloxId) {
@@ -202,7 +212,7 @@ async function checkRole(services: Services, access: AccessStore, discordId: str
   const settings = await access.get();
   const person = settings.people[discordId];
   if (person) {
-    if (person.role === 'none') return NONE(`Blocked by ${person.by}`, base);
+    if (person.role === 'none') return NONE(`Blocked by ${person.by}`, { ...base, blocked: true });
     const role = settings.roles.find((x) => x.id === person.role);
     return { ...base, role: role?.id ?? 'none', roleName: role?.name ?? 'No access', perms: permsFor(role, person), owner: false, why: `Set by ${person.by}` };
   }
@@ -230,6 +240,7 @@ export function permsNeeded(method: string, path: string, action?: string): Perm
   const post = method === 'POST';
   if (path === '/theme') return ['view'];
   if (path === '/access' || path.startsWith('/access/')) return ['access'];
+  if (path === '/site') return ['site'];
   if (/^\/(approvals|panels|servers|links)(\/|$)/.test(path)) return ['discord'];
   if (/^\/audit(\/|$|\.csv)/.test(path)) return ['audit'];
   if (path === '/promotions' && post) {

@@ -119,13 +119,13 @@ export interface NavCounts {
   requests?: number;
 }
 
-export function layout(opts: { title: string; session: Session; body: Html; nav?: string; counts?: NavCounts; bare?: boolean; path?: string; refreshSec?: number; site?: string; perms?: readonly string[]; roleName?: string; hide?: string[] }): string {
+export function layout(opts: { title: string; session: Session; body: Html; nav?: string; counts?: NavCounts; bare?: boolean; path?: string; refreshSec?: number; site?: string; perms?: readonly string[]; roleName?: string; me?: boolean; hide?: string[] }): string {
   const { session: s } = opts;
   const flash = s.flash;
   s.flash = undefined;
   const light = s.theme === 'light';
   const can = (perm?: string) => !perm || !opts.perms || opts.perms.includes(perm);
-  const item = (href: string, label: string, key: string, count?: number, perm?: string) =>
+  const item = (href: string, label: string, key: string, count?: number, perm: string | undefined = 'view') =>
     !can(perm) || opts.hide?.includes(key)
       ? ''
       : html`<a href="${href}" class="nav-item"${opts.nav === key ? new Html(' aria-current="page"') : ''}><span>${label}</span>${count ? html`<span class="count">${count}</span>` : ''}</a>`;
@@ -155,10 +155,11 @@ export function layout(opts: { title: string; session: Session; body: Html; nav?
 ${
   signedIn
     ? html`<aside class="side">
-  <a class="brand" href="/"><img src="/static/logo.png" alt="" width="30" height="30"><span><b>Hong Kong 1941</b><small>Staff dashboard</small></span></a>
+  <a class="brand" href="${can('view') ? '/' : '/me'}"><img src="/static/logo.png" alt="" width="30" height="30"><span><b>Hong Kong 1941</b><small>${can('view') ? 'Staff dashboard' : 'Service records'}</small></span></a>
   <nav class="nav" aria-label="Main">
     ${item('/', 'Overview', 'home')}
-    <div class="nav-section">Unit</div>
+    ${opts.me ? item('/me', 'My service record', 'me', undefined, '') : ''}
+    ${can('view') ? html`<div class="nav-section">Unit</div>` : ''}
     ${item('/promotions', 'Promotions', 'promotions', opts.counts?.requests)}
     ${item('/members', 'Members', 'members')}
     ${item('/groups', 'Groups', 'groups')}
@@ -168,12 +169,13 @@ ${
     ${item('/panels', 'Panels', 'panels', undefined, 'discord')}
     ${item('/servers', 'Servers', 'servers', undefined, 'discord')}
     ${item('/links', 'Linked accounts', 'links', undefined, 'discord')}
-    <div class="nav-section">Records</div>
+    ${can('view') ? html`<div class="nav-section">Records</div>` : ''}
     ${item('/game-log', 'Game log', 'gamelog')}
     ${item('/trainings', 'Trainings', 'trainings')}
     ${item('/military-police', 'Military police', 'mp')}
     ${item('/audit', 'Audit log', 'audit', undefined, 'audit')}
-    ${can('access') ? html`<div class="nav-section">Settings</div>` : ''}
+    ${can('access') || can('site') ? html`<div class="nav-section">Settings</div>` : ''}
+    ${item('/site', 'Public page', 'site', undefined, 'site')}
     ${item('/access', 'Access', 'access', undefined, 'access')}
   </nav>
   <div class="side-foot">
@@ -187,6 +189,33 @@ ${
 ${flash ? html`<div class="flash ${flash.kind}" role="status">${flash.text}</div>` : ''}
 ${opts.body}
 </main>
+</body>
+</html>`.value;
+}
+
+/** The public page's frame: no sidebar or sign-in, indexable, dark. */
+export function publicLayout(opts: { title: string; description: string; site?: string; body: Html }): string {
+  return html`<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>${opts.title}</title>
+<link rel="icon" href="/static/logo.png" type="image/png">
+<meta name="description" content="${opts.description}">
+<meta name="theme-color" content="#c8102e">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="${opts.title}">
+<meta property="og:title" content="${opts.title}">
+<meta property="og:description" content="${opts.description}">${opts.site ? html`
+<meta property="og:url" content="${opts.site}/">
+<meta property="og:image" content="${opts.site}/static/logo.png">` : ''}
+<meta name="twitter:card" content="summary">
+<link rel="stylesheet" href="/static/style.css?v=${STYLE_VERSION}">
+</head>
+<body class="public">
+${opts.body}
 </body>
 </html>`.value;
 }
@@ -509,6 +538,44 @@ select.role-pick{min-height:30px;padding:3px 8px;width:auto;min-width:200px;max-
 fieldset.group-picks{border:1px solid var(--line);border-radius:var(--r-sm);padding:10px 14px;margin:8px 0 0;width:100%;display:flex;flex-wrap:wrap;gap:4px 18px}
 fieldset.group-picks legend{font-size:.78rem;font-weight:600;color:var(--ink-2);padding:0 4px}
 fieldset.group-picks .check{margin:0}
+.public{background:var(--bg);color:var(--ink)}
+.pub-wrap{max-width:1040px;margin:0 auto;padding:0 24px}
+.pub-top{border-bottom:1px solid var(--line)}
+.pub-top .pub-wrap{display:flex;align-items:center;justify-content:space-between;gap:16px;min-height:60px}
+.pub-brand{display:flex;align-items:center;gap:10px;color:var(--ink);font-weight:600;text-decoration:none}
+.pub-brand img{border-radius:4px}
+.pub-hero{padding:64px 0 48px;border-bottom:1px solid var(--line)}
+.pub-hero .pub-wrap{display:grid;grid-template-columns:1fr auto;gap:40px;align-items:center}
+.pub-hero h1{font-size:2.4rem;line-height:1.15;margin:0 0 6px;letter-spacing:-.01em}
+.pub-hero .pub-kicker{color:var(--muted);margin:0 0 20px;font-size:.95rem}
+.pub-hero p.pub-intro{color:var(--ink-2);font-size:1.05rem;line-height:1.6;max-width:60ch;margin:0 0 14px}
+.pub-hero .btn-row{margin-top:24px}
+.pub-crest{width:180px;height:180px;object-fit:contain}
+.pub-facts{display:flex;flex-wrap:wrap;gap:0;border-bottom:1px solid var(--line)}
+.pub-fact{flex:1 1 160px;padding:20px 0;display:flex;flex-direction:column;gap:2px}
+.pub-fact b{font-size:1.5rem;font-weight:600}
+.pub-fact span{color:var(--muted);font-size:.85rem}
+.pub-section{padding:44px 0;border-bottom:1px solid var(--line)}
+.pub-section h2{font-size:1.25rem;margin:0 0 4px}
+.pub-section .pub-lead{color:var(--muted);margin:0 0 20px}
+.pub-events{list-style:none;margin:0;padding:0;display:grid;gap:10px}
+.pub-events li{display:grid;grid-template-columns:150px 1fr;gap:16px;padding:14px 16px;border:1px solid var(--line);border-radius:var(--r-sm);background:var(--panel)}
+.pub-events .when b{display:block}
+.pub-events .when small,.pub-events .what small{color:var(--muted)}
+.pub-events .what b{display:block;margin-bottom:2px}
+.pub-divs{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:12px}
+.pub-div{display:flex;gap:14px;padding:16px;border:1px solid var(--line);border-radius:var(--r-sm);background:var(--panel)}
+.pub-div img,.pub-div .server-ph{width:48px;height:48px;border-radius:6px;flex:none}
+.pub-div b{display:block}
+.pub-div small{color:var(--muted);display:block;margin:2px 0 8px}
+.pub-ranks{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:0 24px;margin:0;padding:0;list-style:none}
+.pub-ranks li{display:flex;justify-content:space-between;gap:10px;padding:8px 0;border-bottom:1px solid var(--line);font-size:.92rem}
+.pub-ranks li span{color:var(--muted);font-variant-numeric:tabular-nums}
+.pub-foot{padding:28px 0 40px;color:var(--muted);font-size:.85rem}
+.pub-foot .pub-wrap{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
+.pub-foot a{color:var(--muted)}
+@media (max-width:720px){.pub-hero{padding:40px 0 32px}.pub-hero .pub-wrap{grid-template-columns:1fr}.pub-crest{width:110px;height:110px;order:-1}.pub-hero h1{font-size:1.8rem}.pub-events li{grid-template-columns:1fr;gap:6px}.pub-wrap{padding:0 16px}}
+.next-need{margin:6px 0 0;color:var(--ink-2)}
 .perm-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:8px}
 .perm{display:flex;gap:10px;align-items:flex-start;padding:9px 11px;border:1px solid var(--line);border-radius:var(--r-sm);cursor:pointer}
 .perm:hover{border-color:var(--line-2)}

@@ -113,7 +113,7 @@ async function start(over: { bannedUntil?: number; patchStatus?: number; env?: R
     const id = String((init.headers as Record<string, string>).authorization ?? '').replace('Bearer ', '');
     return json({ id, username: id === ADMIN ? 'owner' : 'officer', global_name: id === ADMIN ? 'The Owner' : 'Lt Officer', avatar: null });
   };
-  const dash = createDashboard({ services, client: () => fc.client as never, fetch: discord as never, gameLogPollMs: 0, scanWaitMs: 5000, accessFile: null });
+  const dash = createDashboard({ services, client: () => fc.client as never, fetch: discord as never, gameLogPollMs: 0, scanWaitMs: 5000, accessFile: null, publicSiteFile: null });
   open.push(dash);
   const base = `http://127.0.0.1:${await dash.listen(0, '127.0.0.1')}`;
   /** A browser signed in as one Discord user. */
@@ -419,11 +419,46 @@ function setPerson(post: Post, id: string, role: string, extra: Record<string, s
 describe('dashboard access levels', () => {
   const OFFICER = '777000000000000001';
 
-  it('only owners get in until an owner opens it up', async () => {
-    const { as, services } = await start();
-    await services.links.linkVerified(OFFICER, { id: 42, name: 'Lt_Officer' }, 'manual');
-    const shut = await as(OFFICER);
-    expect(await shut.signIn.text()).toContain('not enough for dashboard access');
+  it('without a staff role, a linked member only gets their own service record', async () => {
+    const { as, post, services } = await start();
+    await services.links.linkVerified(OFFICER, { id: 99, name: 'Pte_Target' }, 'manual');
+    const me = await as(OFFICER);
+    expect(me.signIn.status).toBe(303);
+    expect(me.signIn.headers.get('location')).toBe('/me');
+    const record = await (await me.req('/me')).text();
+    expect(record).toContain('<h1>Pte_Target</h1>');
+    expect(record).toContain('Next on the ladder');
+    expect(record).toContain('Corporal');
+    expect(record).toContain('Member</small>');
+    expect(record).not.toContain('href="/members"');
+    expect(record).not.toContain('href="/promotions"');
+    expect(record).not.toContain('Staff commands naming them');
+    expect((await me.req('/')).headers.get('location')).toBe('/me');
+    expect((await me.req('/members/99')).status).toBe(403);
+    expect((await me.req('/promotions')).status).toBe(403);
+    expect((await me.post('/members/99', { action: 'rank', roleId: '3', expectRoleId: '2' })).status).toBe(403);
+    // an owner can switch member sign-in off
+    await post('/access', { action: 'members' });
+    expect(await (await as(OFFICER)).signIn.text()).toContain('not enough for dashboard access');
+  });
+
+  it('nobody without a linked account, and nobody blocked, gets in', async () => {
+    const { as, post, services } = await start();
+    expect(await (await as(OFFICER)).signIn.text()).toContain('No linked Roblox account');
+    await services.links.linkVerified(OFFICER, { id: 99, name: 'Pte_Target' }, 'manual');
+    await setPerson(post, OFFICER, 'none');
+    expect(await (await as(OFFICER)).signIn.text()).toContain('Blocked by The Owner');
+  });
+
+  it('staff see My service record in the menu too', async () => {
+    const { as, post, services } = await start();
+    await services.links.linkVerified(OFFICER, { id: 99, name: 'Pte_Target' }, 'manual');
+    await setPerson(post, OFFICER, 'viewer');
+    const v = await as(OFFICER);
+    const home = await (await v.req('/')).text();
+    expect(home).toContain('href="/me"');
+    expect(home).toContain('href="/members"');
+    expect(await (await v.req('/me')).text()).toContain('<h1>Pte_Target</h1>');
   });
 
   it('officers by army rank ask for promotions; an admin approves them', async () => {
@@ -967,5 +1002,57 @@ describe('trainings and military police pages', () => {
     ARRESTS.splice(0, ARRESTS.length, { t: NOW_S, who: 'Pte_New', whoId: 97, by: 'MP_Price', charges: ['Spawn killing'], minutes: 2 });
     await services.arrests.refresh();
     expect((await services.arrests.list()).map((e) => e.who)).toEqual(['Pte_New', 'Pte_Target', 'Pte_Target', 'Pte_Other']);
+  });
+});
+
+describe('the public page', () => {
+  const PUBLIC = { 'x-forwarded-host': '1940canada.com' };
+
+  it('is at /welcome without signing in, with events, divisions and ranks', async () => {
+    const { services, post } = await start();
+    await post('/groups', { action: 'add', group: String(DIV) });
+    const port = new URL((await post('/site', { enabled: '1', hosts: '', title: 'Hong Kong 1941', intro: 'First paragraph.\n\nSecond one.', discordInvite: 'https://discord.gg/abc123', showEvents: '1', showDivisions: '1', showRanks: '1' })).url).port;
+    const page = await (await fetch(`http://127.0.0.1:${port}/welcome`)).text();
+    expect(page).toContain('<h1>Hong Kong 1941</h1>');
+    expect(page).toContain('<p class="pub-intro">Second one.</p>');
+    expect(page).toContain('href="https://discord.gg/abc123"');
+    expect(page).toContain(`href="https://www.roblox.com/groups/${ARMY}"`);
+    expect(page).toContain('Royal Rifles of Canada');
+    expect(page).toContain('Corporal');
+    expect(page).toContain('<meta property="og:description" content="First paragraph.">');
+    expect(page).not.toContain('noindex');
+    expect(page).not.toContain('_csrf');
+    void services;
+  });
+
+  it('shows at its own address, which has nothing else', async () => {
+    const { post } = await start();
+    const res = await post('/site', { enabled: '1', hosts: 'https://1940canada.com/, www.1940canada.com', title: 'Hong Kong 1941', intro: 'Hello.', showEvents: '1' });
+    const base = new URL(res.url).origin;
+    const home = await fetch(`${base}/`, { headers: PUBLIC, redirect: 'manual' });
+    expect(home.status).toBe(200);
+    expect(await home.text()).toContain('class="public"');
+    const other = await fetch(`${base}/members`, { headers: PUBLIC, redirect: 'manual' });
+    expect(other.status).toBe(302);
+    expect(other.headers.get('location')).toBe('/');
+    // the dashboard's own address is unchanged
+    expect((await fetch(`${base}/`, { redirect: 'manual' })).headers.get('location')).toBe('/login');
+  });
+
+  it('checks the settings, and only people with the site permission can change them', async () => {
+    const { req, post, as, services } = await start();
+    expect(await (await req('/site')).text()).toContain('Public page');
+    await post('/site', { enabled: '1', hosts: 'not a host', title: 'X', intro: '' });
+    expect(await (await req('/site')).text()).toContain('isn’t an address like');
+    await post('/site', { enabled: '1', hosts: '', title: 'X', intro: '', discordInvite: 'https://evil.example/x' });
+    expect(await (await req('/site')).text()).toContain('should look like https://discord.gg');
+    await post('/site', { title: 'Off now', intro: '' });
+    const base = new URL((await req('/site')).url).origin;
+    expect((await fetch(`${base}/welcome`, { redirect: 'manual' })).status).toBe(303); // off: back to the dashboard (sign in)
+    await services.links.linkVerified('777000000000000001', { id: 42, name: 'Lt_Officer' }, 'manual');
+    await setPerson(post, '777000000000000001', 'officer');
+    const lt = await as('777000000000000001');
+    expect((await lt.req('/site')).status).toBe(403);
+    expect(await (await lt.req('/')).text()).not.toContain('href="/site"');
   });
 });
