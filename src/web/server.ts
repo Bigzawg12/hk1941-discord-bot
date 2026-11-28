@@ -126,7 +126,7 @@ const startedAt = Date.now();
 /** Game log: read the game again when the page is opened and the copy is older than this. */
 const GAME_LOG_FRESH_MS = 60_000;
 /** Pages a sign-in may return to (never /favicon.ico and the like). */
-const RETURNABLE = /^\/(approvals|promotions|members(\/\d{1,19})?|groups(\/\d{1,15})?|game-log|servers(\/\d{15,25})?|panels(\/new|\/\d{15,25})?|links|access|audit|events)?$/;
+const RETURNABLE = /^\/(approvals|promotions|members(\/\d{1,19})?|groups(\/\d{1,15})?|game-log|servers(\/\d{15,25})?|panels(\/new|\/\d{15,25})?|links|access|audit|events|trainings|military-police)?$/;
 
 function readBody(req: IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -1410,7 +1410,7 @@ export function createDashboard(deps: DashboardDeps) {
 
     const stats = html`<div class="stats">
       <div class="stat"><span class="stat-n">${pts.total}</span><span class="stat-l">points</span></div>
-      <div class="stat"><span class="stat-n">${d.training.attended}</span><span class="stat-l">trainings</span></div>
+      <a class="stat" href="/trainings?member=${id}"><span class="stat-n">${d.training.attended}</span><span class="stat-l">trainings</span></a>
       <div class="stat"><span class="stat-n">${hours(s.deployedTime)}</span><span class="stat-l">in the field</span></div>
       <div class="stat"><span class="stat-n">${hours(s.playtime)}</span><span class="stat-l">played</span></div>
       <div class="stat"><span class="stat-n">${Object.keys(d.medals.a).length}</span><span class="stat-l">medals</span></div>
@@ -1421,7 +1421,7 @@ export function createDashboard(deps: DashboardDeps) {
       html`<dl class="meta">
         <dt>Ban</dt><dd>${ban ? html`${banned ? badge(ban.untilT === 0 ? 'Permanent' : `Until ${utc(ban.untilT * 1000)}`, 'bad') : html`<span class="muted">Expired ${utc(ban.untilT * 1000)}</span>`} ${ban.reason ?? ''}${ban.by ? html` <small class="muted">by ${ban.by}</small>` : ''}` : html`<span class="muted">None</span>`}</dd>
         <dt>Jail</dt><dd>${d.mp.jailLeft > 0 ? html`${badge(`${Math.ceil(d.mp.jailLeft / 60)} min left`, 'warn')} ${d.mp.jailCharges} <small class="muted">by ${d.mp.jailBy}</small>` : html`<span class="muted">Not in jail</span>`}</dd>
-        <dt>Arrests</dt><dd>${d.mp.arrests.length}</dd>
+        <dt>Arrests</dt><dd>${d.mp.arrests.length}${d.mp.arrests.length ? html` · <a href="/military-police?who=${id}">in the MP log</a>` : ''}</dd>
       </dl>
       ${
         arrests.length
@@ -2480,10 +2480,12 @@ export function createDashboard(deps: DashboardDeps) {
   };
 
   async function eventsPage(r: Req): Promise<string> {
-    const [events, servers] = await Promise.all([
+    const [events, servers, waiting] = await Promise.all([
       services.global.events().catch(() => [] as GameEvent[]),
       services.servers.list().catch(() => ({ servers: [] as unknown[] })),
+      services.eventQueue.list(),
     ]);
+    const waitingAdds = waiting.filter((x) => x.act === 'event_add').map((x) => ({ q: x, e: x.args as { start: number; title: string; detail: string } }));
     const upcoming = events.filter((e) => e.start * 1000 > now() - 3 * 3600_000).sort((a, b) => a.start - b.start);
     // month grid
     const today = new Date(now());
@@ -2495,6 +2497,14 @@ export function createDashboard(deps: DashboardDeps) {
     const lead = (first.getUTCDay() + 6) % 7; // Monday first
     const monthKey = (y: number, m: number) => `${new Date(Date.UTC(y, m, 1)).toISOString().slice(0, 7)}`;
     const byDay = new Map<number, GameEvent[]>();
+    for (const w of waitingAdds) {
+      const d = new Date(w.e.start * 1000);
+      if (d.getUTCFullYear() === year && d.getUTCMonth() === month) {
+        const list = byDay.get(d.getUTCDate()) ?? [];
+        list.push({ id: `w${w.q.id}`, title: `${w.e.title} (waiting)`, detail: w.e.detail, start: w.e.start, host: w.q.byName });
+        byDay.set(d.getUTCDate(), list);
+      }
+    }
     for (const e of events) {
       const d = new Date(e.start * 1000);
       if (d.getUTCFullYear() === year && d.getUTCMonth() === month) {
@@ -2510,7 +2520,7 @@ export function createDashboard(deps: DashboardDeps) {
       const list = (byDay.get(d) ?? []).sort((a, b) => a.start - b.start);
       const past = Date.UTC(year, month, d + 1) <= now();
       cells.push(html`<div class="cal-cell${d === todayKey ? ' today' : ''}${past ? ' past' : ''}"><span class="cal-day">${d}</span>
-        ${list.slice(0, 3).map((e) => html`<a class="cal-event" href="#e-${e.id}" title="${e.title}"><span>${fmtTime(e.start)}</span> ${e.title}</a>`)}
+        ${list.slice(0, 3).map((e) => html`<a class="cal-event${e.id.startsWith('w') ? ' waiting' : ''}" href="#e-${e.id}" title="${e.title}"><span>${fmtTime(e.start)}</span> ${e.title}</a>`)}
         ${list.length > 3 ? html`<span class="cal-more">+${list.length - 3} more</span>` : ''}</div>`);
     }
     const calendar = card(
@@ -2532,11 +2542,23 @@ export function createDashboard(deps: DashboardDeps) {
           )}</ul>`
         : empty('No events coming up', officer ? 'Schedule one with the form.' : undefined),
     );
+    const waitingCard = waiting.length
+      ? card(
+          'Waiting for a game server',
+          html`<p class="hint">No server was running when these were made. The bot sends them as soon as one starts (it checks every minute); the server then saves them as usual.</p>
+          <ul class="list event-list">${waiting.map((x) => {
+            const a = x.args as { start?: number; title?: string; detail?: string; eventId?: string };
+            return html`<li id="e-w${x.id}"><span class="event-when">${a.start ? html`<b>${fmtTime(a.start)}</b><small>${fmtDay(a.start)}</small>` : html`<b>Cancel</b><small>#${a.eventId}</small>`}</span>
+              <span class="grow"><span class="title">${x.act === 'event_add' ? a.title : `Cancel event #${a.eventId}`}</span><small class="muted">by ${x.byName} · waiting ${ago(now() - x.createdAt).replace(' ago', '')}</small></span>
+              ${officer ? html`<form method="post" action="/events">${csrfField(r.session)}<input type="hidden" name="action" value="unqueue"><input type="hidden" name="id" value="${x.id}"><button class="secondary sm">Remove</button></form>` : ''}</li>`;
+          })}</ul>`,
+        )
+      : '';
     const tomorrow = new Date(now() + 86400_000).toISOString().slice(0, 10);
     const form = officer
       ? card(
           'Schedule an event',
-          html`${live ? '' : html`<p class="flash bad">No game server is running right now. Events are saved by a live server, so this will only work once one is up.</p>`}
+          html`${live ? '' : html`<p class="flash">No game server is running right now. You can still schedule: it waits here and goes to the game as soon as a server starts.</p>`}
           <form method="post" action="/events">${csrfField(r.session)}<input type="hidden" name="action" value="schedule">
             ${field('Title', 'ev-title', html`<input id="ev-title" name="title" maxlength="60" required placeholder="Defence of Wong Nai Chung Gap">`)}
             ${field('Details (optional)', 'ev-detail', html`<input id="ev-detail" name="detail" maxlength="120" placeholder="Muster at the parade ground">`)}
@@ -2552,7 +2574,7 @@ export function createDashboard(deps: DashboardDeps) {
       title: 'Events',
       nav: 'events',
       body: html`${pageHead('Events', html`In-game events, the same list as <code>;events</code> and the Discord calendars. Times are UTC (now ${new Date(now()).toISOString().slice(11, 16)}).`)}
-      <div class="grid-2 events-grid"><div class="stack">${calendar}</div><div class="stack">${form}${list}</div></div>`,
+      <div class="grid-2 events-grid"><div class="stack">${calendar}</div><div class="stack">${form}${waitingCard}${list}</div></div>`,
     });
   }
 
@@ -2562,16 +2584,19 @@ export function createDashboard(deps: DashboardDeps) {
     if (!link) throw new UserFacingError('Link your Roblox account first (/verify in Discord): in-game events are posted under it.');
     const actor = { d: r.session.user!.id, r: link.robloxId, n: link.robloxName, t: actorOf(r).tier };
     const byName = `${r.session.user!.globalName ?? r.session.user!.username} (dashboard)`;
-    const acks = services.config.bridge.acksEnabled;
+    if (f.action === 'unqueue') {
+      const gone = await services.eventQueue.remove(f.id ?? '');
+      if (!gone) throw new UserFacingError('That was already sent, or removed.');
+      await services.audit.record({ actorId: actor.d, actorName: byName, action: 'Removed a waiting event change', detail: gone.act === 'event_add' ? `Schedule "${(gone.args as { title: string }).title}"` : `Cancel #${(gone.args as { eventId: string }).eventId}`, ok: true });
+      flash(r.session, 'ok', 'Removed. It won’t be sent.');
+      return;
+    }
     if (f.action === 'cancel') {
       const eventId = (f.id ?? '').trim();
       if (!/^\d{1,8}$/.test(eventId)) throw new UserFacingError('That isn’t an event number.');
-      const res = await services.bridge.send('event_cancel', actor, { eventId });
-      const text = describeResult(res, acks);
-      services.global.invalidate('HK1941_Events', 'list');
-      services.eventSync.syncSoon();
-      await services.audit.record({ actorId: actor.d, actorName: byName, action: `Cancel event #${eventId}`, detail: `Result: ${text}`, ok: !acks || res.ack?.ok !== false });
-      flash(r.session, acks && !res.ack ? 'bad' : 'ok', `Cancel event #${eventId}: ${text}`);
+      const res = await services.eventQueue.send('event_cancel', actor, { eventId }, byName);
+      await services.audit.record({ actorId: actor.d, actorName: byName, action: `Cancel event #${eventId}`, detail: `Result: ${res.text}`, ok: res.ok });
+      flash(r.session, res.ok ? 'ok' : 'bad', `Cancel event #${eventId}: ${res.text}`);
       return;
     }
     if (f.action !== 'schedule') throw new UserFacingError('Unknown action.');
@@ -2585,13 +2610,194 @@ export function createDashboard(deps: DashboardDeps) {
     const nowSec = Math.floor(now() / 1000);
     if (start < nowSec - 60) throw new UserFacingError('That time has already passed. Times are UTC.');
     if (start > nowSec + 60 * 86400) throw new UserFacingError('Events can be scheduled up to 60 days ahead.');
-    const res = await services.bridge.send('event_add', actor, { start, title, detail });
-    let text = describeResult(res, acks);
-    if (acks && !res.ack) text += ' It is NOT on the in-game list yet: try again when a server is up.';
-    services.global.invalidate('HK1941_Events', 'list');
-    if (!acks || res.ack?.ok !== false) services.eventSync.syncSoon();
-    await services.audit.record({ actorId: actor.d, actorName: byName, action: 'Schedule event', detail: `${title}${detail ? ` — ${detail}` : ''} at ${new Date(start * 1000).toISOString().slice(0, 16).replace('T', ' ')} UTC\nResult: ${text}`, ok: !acks || res.ack?.ok !== false });
-    flash(r.session, acks && !res.ack ? 'bad' : 'ok', `${title}${res.ack?.eventId ? ` (#${res.ack.eventId})` : ''}: ${text}`);
+    const res = await services.eventQueue.send('event_add', actor, { start, title, detail }, byName);
+    await services.audit.record({ actorId: actor.d, actorName: byName, action: 'Schedule event', detail: `${title}${detail ? ` — ${detail}` : ''} at ${new Date(start * 1000).toISOString().slice(0, 16).replace('T', ' ')} UTC\nResult: ${res.text}`, ok: res.ok });
+    flash(r.session, res.ok ? 'ok' : 'bad', `${title}${res.eventId ? ` (#${res.eventId})` : ''}: ${res.text}`);
+  }
+
+  // ---------- trainings ----------
+
+  const RECORDS_FRESH_MS = 60_000;
+  async function freshList<T>(a: { lastRefresh: number; refresh(): Promise<number>; list(): Promise<T[]> }, what: string): Promise<T[]> {
+    if (now() - a.lastRefresh > RECORDS_FRESH_MS) await a.refresh().catch((err) => services.logger.warn({ err }, `${what} refresh failed`));
+    return a.list();
+  }
+  const syncedNote = (a: { lastRefresh: number; lastError: string | null }, count: number, noun: string) =>
+    a.lastError
+      ? badge(`Couldn't read the game: ${a.lastError.slice(0, 80)}`, 'bad')
+      : html`<span class="muted">${a.lastRefresh ? `Synced ${ago(now() - a.lastRefresh)} · ` : ''}${count.toLocaleString('en-GB')} ${noun} kept</span>`;
+  const minutes = (sec: number) => (sec >= 3600 ? `${Math.floor(sec / 3600)} h ${Math.round((sec % 3600) / 60)} min` : `${Math.max(1, Math.round(sec / 60))} min`);
+  const top = <K,>(items: K[], n = 5) => {
+    const counts = new Map<K, number>();
+    for (const x of items) counts.set(x, (counts.get(x) ?? 0) + 1);
+    return [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, n);
+  };
+
+  async function trainingsPage(r: Req): Promise<string> {
+    const all = await freshList(services.trainings, 'trainings');
+    const q = (r.url.searchParams.get('q') ?? '').trim().slice(0, 80).toLowerCase();
+    const host = (r.url.searchParams.get('host') ?? '').trim().slice(0, 40);
+    const member = Number(r.url.searchParams.get('member')) || 0;
+    const rows = all.filter(
+      (e) =>
+        (!q || `${e.title ?? ''} ${e.pad ?? ''} ${e.host ?? ''}`.toLowerCase().includes(q)) &&
+        (!host || e.host === host) &&
+        (!member || e.hostId === member || (e.people ?? []).some((p) => p.id === member)),
+    );
+    const pages = Math.max(1, Math.ceil(rows.length / 25));
+    const pageNo = Math.min(pages, Math.max(1, Number(r.url.searchParams.get('page')) || 1));
+    const shown = rows.slice((pageNo - 1) * 25, pageNo * 25);
+    const monthAgo = now() / 1000 - 30 * 86400;
+    const recent = all.filter((e) => (e.start ?? 0) >= monthAgo);
+    const people = recent.flatMap((e) => e.people ?? []);
+    const results = people.filter((p) => p.result === 'Pass' || p.result === 'Fail');
+    const passRate = results.length ? Math.round((results.filter((p) => p.result === 'Pass').length / results.length) * 100) : null;
+    const topHosts = top(recent.map((e) => e.host ?? '?'));
+    const topAttendees = top(people.map((p) => p.name ?? '?'));
+    const hosts = [...new Set(all.map((e) => e.host ?? ''))].filter(Boolean).sort((a, b) => a.localeCompare(b));
+    const memberName = member ? (await services.users.namesFor([member])).get(member)?.name ?? String(member) : '';
+    const qs = (p: Record<string, string | number | undefined>) => {
+      const u = new URLSearchParams();
+      for (const [k, v] of Object.entries({ q, host, member: member || undefined, ...p })) if (v) u.set(k, String(v));
+      const str = u.toString();
+      return `/trainings${str ? `?${str}` : ''}`;
+    };
+    const RESULT: Record<string, Tone> = { Pass: 'ok', Fail: 'bad' };
+    const opt = (v: string, label: string, cur: string) => html`<option value="${v}"${v === cur ? new Html(' selected') : ''}>${label}</option>`;
+    const list = shown.map((e) => {
+      const ppl = e.people ?? [];
+      const passed = ppl.filter((p) => p.result === 'Pass').length;
+      const failed = ppl.filter((p) => p.result === 'Fail').length;
+      const len = e.ended && e.start ? e.ended - e.start : 0;
+      return html`<details class="record">
+        <summary>
+          <span class="record-when"><b>${e.start ? new Date(e.start * 1000).toISOString().slice(0, 10) : '–'}</b><small>${e.start ? `${new Date(e.start * 1000).toISOString().slice(11, 16)} UTC · ${ago(now() - e.start * 1000)}` : ''}</small></span>
+          <span class="grow"><span class="title">${e.title ?? 'Training'}</span><small class="muted">${e.pad ?? ''}${len ? ` · ${minutes(len)}` : ''}</small></span>
+          <span class="record-host">${e.hostId ? html`<a href="/members/${e.hostId}">${e.host}</a>` : e.host ?? '?'}<small class="muted">${e.hostRole ?? ''}</small></span>
+          <span class="record-count"><b>${ppl.length}</b> <small class="muted">attended</small>${passed || failed ? html`<small class="muted">${passed} passed · ${failed} failed</small>` : ''}</span>
+        </summary>
+        ${
+          ppl.length
+            ? html`<div class="table-wrap"><table><thead><tr><th>Name</th><th>Unit</th><th>Result</th><th>Stayed</th></tr></thead><tbody>
+              ${ppl.map((p) => html`<tr${member && p.id === member ? new Html(' class="hl"') : ''}><td>${p.id ? html`<a href="/members/${p.id}">${p.name}</a>` : p.name}</td><td>${p.unit || html`<span class="muted">–</span>`}</td>
+                <td>${p.result ? badge(p.result, RESULT[p.result] ?? 'muted') : html`<span class="muted">–</span>`}</td>
+                <td>${p.left ? html`<span class="muted">left early</span>` : 'to the end'}</td></tr>`)}
+              </tbody></table></div>`
+            : html`<p class="muted">Nobody on the roll.</p>`
+        }
+      </details>`;
+    });
+    return page(r, {
+      title: 'Trainings',
+      nav: 'trainings',
+      body: html`${pageHead('Trainings', html`Every training run in game, with who hosted it and who attended. ${syncedNote(services.trainings, all.length, 'trainings')}`)}
+      <div class="stats">
+        <div class="stat"><span class="stat-n">${recent.length}</span><span class="stat-l">trainings in 30 days</span></div>
+        <div class="stat"><span class="stat-n">${new Set(people.map((p) => p.id ?? p.name)).size}</span><span class="stat-l">people trained in 30 days</span></div>
+        <div class="stat"><span class="stat-n">${recent.length ? Math.round(people.length / recent.length) : 0}</span><span class="stat-l">average attendance</span></div>
+        <div class="stat"><span class="stat-n">${passRate === null ? '–' : `${passRate}%`}</span><span class="stat-l">pass rate</span></div>
+      </div>
+      <div class="grid-2 records-grid">
+        <section class="card flush">
+          <form method="get" action="/trainings" class="toolbar">
+            <div class="field grow"><label for="q">Search</label><span class="input-ic">${icon('search')}<input id="q" name="q" value="${q}" placeholder="Title, parade square or host"></span></div>
+            <div class="field"><label for="host">Host</label><select id="host" name="host">${opt('', 'Anyone', host)}${hosts.map((h) => opt(h, h, host))}</select></div>
+            ${member ? html`<input type="hidden" name="member" value="${member}">` : ''}
+            <button>Filter</button>${q || host || member ? html`<a class="btn secondary" href="/trainings">Clear</a>` : ''}
+          </form>
+          ${member ? html`<p class="filter-note">Showing trainings <a href="/members/${member}">${memberName}</a> hosted or attended.</p>` : ''}
+          ${
+            shown.length
+              ? html`<div class="records">${list}</div>
+                ${pages > 1 ? html`<div class="pager"><span class="muted">${rows.length} trainings · page ${pageNo} of ${pages}</span><span class="btn-row">${pageNo > 1 ? html`<a class="btn sm secondary" href="${qs({ page: pageNo - 1 })}">Newer</a>` : ''}${pageNo < pages ? html`<a class="btn sm secondary" href="${qs({ page: pageNo + 1 })}">Older</a>` : ''}</span></div>` : ''}`
+              : empty(all.length ? 'No trainings match' : 'No trainings yet', all.length ? 'Try a different search or clear the filters.' : 'Trainings run on the parade squares in game appear here.')
+          }
+        </section>
+        <div class="stack">
+          ${card('Most trainings hosted', topHosts.length ? html`<ol class="rank-list">${topHosts.map(([name, n]) => html`<li><a href="${qs({ host: name, page: undefined })}">${name}</a><span class="muted">${n}</span></li>`)}</ol>` : html`<p class="muted">Nothing in the last 30 days.</p>`, { action: html`<span class="muted">30 days</span>` })}
+          ${card('Most trainings attended', topAttendees.length ? html`<ol class="rank-list">${topAttendees.map(([name, n]) => html`<li><span>${name}</span><span class="muted">${n}</span></li>`)}</ol>` : html`<p class="muted">Nothing in the last 30 days.</p>`, { action: html`<span class="muted">30 days</span>` })}
+        </div>
+      </div>
+      <p class="muted">The game keeps its latest 100 trainings; the bot keeps a copy, so this history grows over time.</p>`,
+    });
+  }
+
+  // ---------- military police ----------
+
+  async function mpPage(r: Req): Promise<string> {
+    const all = await freshList(services.arrests, 'arrests');
+    const q = (r.url.searchParams.get('q') ?? '').trim().slice(0, 80).toLowerCase();
+    const by = (r.url.searchParams.get('by') ?? '').trim().slice(0, 40);
+    const who = Number(r.url.searchParams.get('who')) || 0;
+    const rows = all.filter(
+      (e) =>
+        (!q || `${e.who ?? ''} ${e.by ?? ''} ${(e.charges ?? []).join(' ')} ${e.notes ?? ''}`.toLowerCase().includes(q)) &&
+        (!by || e.by === by) &&
+        (!who || e.whoId === who),
+    );
+    const pages = Math.max(1, Math.ceil(rows.length / PAGE_SIZE));
+    const pageNo = Math.min(pages, Math.max(1, Number(r.url.searchParams.get('page')) || 1));
+    const shown = rows.slice((pageNo - 1) * PAGE_SIZE, pageNo * PAGE_SIZE);
+    const weekAgo = now() / 1000 - 7 * 86400;
+    const monthAgo = now() / 1000 - 30 * 86400;
+    const month = all.filter((e) => (e.t ?? 0) >= monthAgo);
+    const topCharges = top(month.flatMap((e) => e.charges ?? []));
+    const topMps = top(month.map((e) => e.by ?? '?'));
+    const repeat = top(month.map((e) => `${e.whoId ?? 0}|${e.who ?? '?'}`)).filter(([, n]) => n > 1);
+    const mps = [...new Set(all.map((e) => e.by ?? ''))].filter(Boolean).sort((a, b) => a.localeCompare(b));
+    const whoName = who ? (all.find((e) => e.whoId === who)?.who ?? String(who)) : '';
+    const qs = (p: Record<string, string | number | undefined>) => {
+      const u = new URLSearchParams();
+      for (const [k, v] of Object.entries({ q, by, who: who || undefined, ...p })) if (v) u.set(k, String(v));
+      const str = u.toString();
+      return `/military-police${str ? `?${str}` : ''}`;
+    };
+    const opt = (v: string, label: string, cur: string) => html`<option value="${v}"${v === cur ? new Html(' selected') : ''}>${label}</option>`;
+    return page(r, {
+      title: 'Military police',
+      nav: 'mp',
+      body: html`${pageHead('Military police', html`Every arrest the military police made in game: who, the charges, the sentence and the MP. ${syncedNote(services.arrests, all.length, 'arrests')}`)}
+      <div class="stats">
+        <div class="stat"><span class="stat-n">${all.filter((e) => (e.t ?? 0) >= weekAgo).length}</span><span class="stat-l">arrests in 7 days</span></div>
+        <div class="stat"><span class="stat-n">${month.length}</span><span class="stat-l">arrests in 30 days</span></div>
+        <div class="stat"><span class="stat-n">${new Set(month.map((e) => e.by)).size}</span><span class="stat-l">MPs active in 30 days</span></div>
+        <div class="stat"><span class="stat-n">${month.length ? Math.round(month.reduce((n, e) => n + (e.minutes ?? 0), 0) / month.length) : 0} min</span><span class="stat-l">average sentence</span></div>
+      </div>
+      <div class="grid-2 records-grid">
+        <section class="card flush">
+          <form method="get" action="/military-police" class="toolbar">
+            <div class="field grow"><label for="q">Search</label><span class="input-ic">${icon('search')}<input id="q" name="q" value="${q}" placeholder="Name, charge or notes"></span></div>
+            <div class="field"><label for="by">MP</label><select id="by" name="by">${opt('', 'Any MP', by)}${mps.map((m) => opt(m, m, by))}</select></div>
+            ${who ? html`<input type="hidden" name="who" value="${who}">` : ''}
+            <button>Filter</button>${q || by || who ? html`<a class="btn secondary" href="/military-police">Clear</a>` : ''}
+          </form>
+          ${who ? html`<p class="filter-note">Showing arrests of <a href="/members/${who}">${whoName}</a>.</p>` : ''}
+          ${
+            shown.length
+              ? html`<div class="table-wrap"><table><thead><tr><th>When</th><th>Prisoner</th><th>Charges</th><th class="num">Sentence</th><th>MP</th></tr></thead><tbody>
+                ${shown.map(
+                  (e) => html`<tr>
+                    <td class="nowrap">${e.t ? html`${new Date(e.t * 1000).toISOString().slice(0, 10)}<br><small class="muted">${new Date(e.t * 1000).toISOString().slice(11, 16)} UTC · ${ago(now() - e.t * 1000)}</small>` : '–'}</td>
+                    <td>${e.whoId ? html`<a class="strong" href="/members/${e.whoId}">${e.who}</a>` : e.who ?? '?'}${e.whoId ? html` <a class="icon-btn" href="${qs({ who: e.whoId, page: undefined })}" title="Only ${e.who}" aria-label="Only ${e.who}">${icon('search', 'ic sm')}</a>` : ''}</td>
+                    <td class="wrap"><span class="tags">${(e.charges ?? []).map((c) => badge(c, 'bad'))}</span>${e.notes ? html`<small class="muted">${e.notes}</small>` : ''}</td>
+                    <td class="num nowrap">${e.minutes ?? 0} min</td>
+                    <td>${e.by ?? '?'}</td></tr>`,
+                )}</tbody></table></div>
+                ${pages > 1 ? html`<div class="pager"><span class="muted">${rows.length} arrests · page ${pageNo} of ${pages}</span><span class="btn-row">${pageNo > 1 ? html`<a class="btn sm secondary" href="${qs({ page: pageNo - 1 })}">Newer</a>` : ''}${pageNo < pages ? html`<a class="btn sm secondary" href="${qs({ page: pageNo + 1 })}">Older</a>` : ''}</span></div>` : ''}`
+              : empty(all.length ? 'No arrests match' : 'No arrests yet', all.length ? 'Try a different search or clear the filters.' : 'Arrests made by the military police in game appear here.')
+          }
+        </section>
+        <div class="stack">
+          ${card('Most common charges', topCharges.length ? html`<ol class="rank-list">${topCharges.map(([c, n]) => html`<li><a href="${qs({ q: c, page: undefined })}">${c}</a><span class="muted">${n}</span></li>`)}</ol>` : html`<p class="muted">Nothing in the last 30 days.</p>`, { action: html`<span class="muted">30 days</span>` })}
+          ${card('Most arrests made', topMps.length ? html`<ol class="rank-list">${topMps.map(([m, n]) => html`<li><a href="${qs({ by: m, page: undefined })}">${m}</a><span class="muted">${n}</span></li>`)}</ol>` : html`<p class="muted">Nothing in the last 30 days.</p>`, { action: html`<span class="muted">30 days</span>` })}
+          ${card('Arrested more than once', repeat.length ? html`<ol class="rank-list">${repeat.map(([k, n]) => {
+            const [id, name] = k.split('|');
+            return html`<li>${Number(id) ? html`<a href="${qs({ who: id, page: undefined })}">${name}</a>` : html`<span>${name}</span>`}<span class="muted">${n} times</span></li>`;
+          })}</ol>` : html`<p class="muted">Nobody in the last 30 days.</p>`, { action: html`<span class="muted">30 days</span>` })}
+        </div>
+      </div>
+      <p class="muted">The game keeps its latest 120 arrests; the bot keeps a copy, so this history grows over time. A player's own arrest record is also on their member page.</p>`,
+    });
   }
 
   // ---------- audit log ----------
@@ -2935,6 +3141,8 @@ export function createDashboard(deps: DashboardDeps) {
     const mm = /^\/members\/(\d{1,19})$/.exec(path);
     if (mm) return memberPage(r, Number(mm[1]));
     if (path === '/events') return eventsPage(r);
+    if (path === '/trainings') return trainingsPage(r);
+    if (path === '/military-police') return mpPage(r);
     if (path === '/audit') return auditPage(r);
     if (path === '/audit.csv') return auditCsv(r);
     if (path === '/panels') return panelsPage(r);
@@ -3042,6 +3250,8 @@ export function createDashboard(deps: DashboardDeps) {
   let activityTimer: NodeJS.Timeout | undefined;
   const pollOnce = () => {
     services.adminLog.refresh().catch((err) => services.logger.debug({ err }, 'game log copy failed'));
+    services.trainings.refresh().catch((err) => services.logger.debug({ err }, 'trainings copy failed'));
+    services.arrests.refresh().catch((err) => services.logger.debug({ err }, 'arrests copy failed'));
   };
 
   return {

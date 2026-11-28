@@ -157,6 +157,8 @@ ${
     ${item('/links', 'Linked accounts', 'links', undefined, 3)}
     <div class="nav-section">Records</div>
     ${item('/game-log', 'Game log', 'gamelog')}
+    ${item('/trainings', 'Trainings', 'trainings')}
+    ${item('/military-police', 'Military police', 'mp')}
     ${item('/audit', 'Audit log', 'audit', undefined, 3)}
     ${lvl >= 4 ? html`<div class="nav-section">Settings</div>` : ''}
     ${item('/access', 'Access', 'access', undefined, 4)}
@@ -350,6 +352,7 @@ input[type=checkbox]{width:16px;height:16px;min-height:0;accent-color:var(--prim
 .btn.ok:hover,button.ok:hover{background:#2ea043;border-color:#2ea043}
 .btn.sm,button.sm{padding:2px 10px;min-height:28px;font-size:.82rem}
 .icon-btn{background:none;border:0;color:var(--muted);padding:5px;min-height:0;border-radius:var(--r-sm)}
+.icon-btn{display:inline-flex;vertical-align:middle}
 .icon-btn .ic{display:block}
 .icon-btn:hover{background:var(--panel-2);color:var(--ink)}
 .inline{display:inline-flex;gap:6px;flex-wrap:wrap}
@@ -450,12 +453,37 @@ input.num{width:110px;min-height:32px;padding:4px 8px}
 .cal-cell.today .cal-day{display:inline-grid;place-items:center;width:22px;height:22px;border-radius:50%;background:var(--accent);color:#fff}
 .cal-event{display:block;font-size:.74rem;line-height:1.3;padding:2px 5px;border-radius:4px;background:var(--panel-2);border:1px solid var(--line);color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .cal-event:hover{border-color:var(--line-2);text-decoration:none}
+.cal-event.waiting{border-style:dashed;color:var(--muted)}
 .cal-event span{color:var(--muted);font-variant-numeric:tabular-nums}
 .cal-more{font-size:.72rem;color:var(--muted)}
 .event-when{display:flex;flex-direction:column;min-width:112px}
 .event-when b{font-variant-numeric:tabular-nums}
 .event-when small{color:var(--muted);font-size:.76rem}
 .event-list li:target{background:var(--panel-2)}
+/* records: trainings and military police */
+.records-grid{grid-template-columns:minmax(0,1fr) 300px}
+@media (max-width:1100px){.records-grid{grid-template-columns:minmax(0,1fr)}}
+.records{display:flex;flex-direction:column}
+details.record{border-bottom:1px solid var(--line)}
+details.record:last-child{border-bottom:0}
+details.record>summary{display:flex;gap:16px;align-items:center;padding:12px 20px;cursor:pointer}
+details.record>summary::before{flex:none}
+details.record>summary:hover{background:var(--panel-2)}
+details.record[open]>summary{background:var(--panel-2);border-bottom:1px solid var(--line)}
+details.record .table-wrap{padding:0 0 4px}
+details.record>p{padding:10px 20px;margin:0}
+.record-when{display:flex;flex-direction:column;min-width:120px;font-variant-numeric:tabular-nums}
+.record .grow{flex:1;min-width:0}
+.record .title{display:block;font-weight:600}
+.record .grow small{display:block}
+.record-when small,.record-host small,.record-count small{display:block;font-size:.76rem}
+.record-host{min-width:130px}
+.record-count{min-width:110px;text-align:right}
+.rank-list{margin:0;padding:0 0 0 18px;display:grid;gap:6px}
+.rank-list li{display:flex;justify-content:space-between;gap:10px}
+.rank-list li::marker{color:var(--muted)}
+.filter-note{margin:0;padding:10px 20px;border-bottom:1px solid var(--line);font-size:.88rem;background:var(--panel-2)}
+tr.hl td{background:var(--panel-2)}
 /* groups */
 .autobind{margin:14px 0;border:1px solid var(--line);border-radius:var(--r-sm)}
 .autobind-go{margin-top:4px}

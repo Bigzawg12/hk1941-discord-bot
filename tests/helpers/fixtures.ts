@@ -70,6 +70,9 @@ export function testServices(routes: Route[], envOver: Env = {}): { services: Se
     auditFile: null,
     applicationsFile: null,
     activityFile: null,
+    eventQueueFile: null,
+    trainingsFile: null,
+    arrestsFile: null,
     sleep: async () => undefined,
   });
   return { services, calls };

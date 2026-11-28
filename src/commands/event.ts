@@ -1,6 +1,6 @@
 import { InteractionContextType, SlashCommandBuilder } from 'discord.js';
 import { eventsEmbed } from '../discord/embeds.js';
-import { runLiveAction } from '../discord/liveAction.js';
+import { requireActor } from '../discord/helpers.js';
 import { Tier } from '../permissions/tiers.js';
 import { defineCommand } from '../types.js';
 import { UserFacingError } from '../util/errors.js';
@@ -45,10 +45,18 @@ export default defineCommand({
     if (sub === 'cancel') {
       const eventId = interaction.options.getString('id', true).replace(/^#/, '').trim();
       if (!/^\d{1,8}$/.test(eventId)) throw new UserFacingError('Event ids are numbers, e.g. 4821.');
-      const r = await runLiveAction(ctx, 'event_cancel', { eventId }, { label: `Cancel event #${eventId}` });
-      services.global.invalidate('HK1941_Events', 'list');
-      if (r.ok) services.eventSync.syncSoon();
-      await interaction.editReply(r.text);
+      const actor = requireActor(ctx);
+      await interaction.deferReply();
+      const r = await services.eventQueue.send('event_cancel', actor, { eventId }, `${interaction.user.username} / ${actor.n}`);
+      await services.audit.record({
+        actorId: interaction.user.id,
+        actorName: `${interaction.user.username} / ${actor.n}`,
+        action: `Cancel event #${eventId}`,
+        detail: `Result: ${r.text}`,
+        ok: r.ok,
+        guildId: interaction.guildId,
+      });
+      await interaction.editReply(r.queued ? `⏳ Cancelling event #${eventId}. ${r.text}` : r.text);
       return;
     }
 
@@ -61,15 +69,23 @@ export default defineCommand({
     const title = interaction.options.getString('title', true).trim();
     const detail = interaction.options.getString('detail')?.trim() ?? '';
 
-    const r = await runLiveAction(ctx, 'event_add', { start, title, detail }, {
-      label: 'Schedule event',
-      detail: `${title}${detail ? ` — ${detail}` : ''} at ${discordTime(start, 'F')}`,
-      noAckHint: 'No live server saved it, so it is NOT on the in-game list yet. Try again when a server is up, or use ;event add in game.',
+    const actor = requireActor(ctx);
+    await interaction.deferReply();
+    const by = `${interaction.user.username} / ${actor.n}`;
+    const r = await services.eventQueue.send('event_add', actor, { start, title, detail }, by);
+    await services.audit.record({
+      actorId: interaction.user.id,
+      actorName: by,
+      action: 'Schedule event',
+      detail: `${title}${detail ? ` — ${detail}` : ''} at ${discordTime(start, 'F')}\nResult: ${r.text}`,
+      ok: r.ok,
+      guildId: interaction.guildId,
     });
-    services.global.invalidate('HK1941_Events', 'list');
-
-    if (r.ok) services.eventSync.syncSoon(); // Events tabs and calendars pick it up
     const id = r.eventId ? ` #${r.eventId}` : '';
-    await interaction.editReply(`🗓️ Event${id} **${title}** at ${discordTime(start, 'F')} (${discordTime(start, 'R')}).\n${r.text}`);
+    await interaction.editReply(
+      r.queued
+        ? `⏳ **${title}** at ${discordTime(start, 'F')} (${discordTime(start, 'R')}). ${r.text}`
+        : `🗓️ Event${id} **${title}** at ${discordTime(start, 'F')} (${discordTime(start, 'R')}).\n${r.text}`,
+    );
   },
 });

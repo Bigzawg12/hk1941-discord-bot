@@ -24,6 +24,8 @@ async function main(): Promise<void> {
   // point values and rank requirements from the dashboard (the game reads the same entry)
   await services.serviceSettings.load();
   const settingsTimer = setInterval(() => void services.serviceSettings.load(), 5 * 60_000).unref();
+  // event changes made while no game server was running go out when one is
+  services.eventQueue.start();
   services.commands = await loadCommands();
 
   // No privileged intents by default (member roles come with each interaction). AUTO_UPDATE_ON_JOIN
@@ -50,6 +52,7 @@ async function main(): Promise<void> {
     logger.info({ signal }, 'shutting down');
     services.eventSync.stop();
     clearInterval(settingsTimer);
+    services.eventQueue.stop();
     await services.audit.flush();
     await dashboard?.close();
     await client.destroy();

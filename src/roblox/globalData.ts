@@ -39,13 +39,15 @@ export interface BanRecord {
 
 /** HK1941_Trainings/recent (TrainingServer log). */
 export interface TrainingLogEntry {
+  id?: string;
   title?: string;
   pad?: string;
   host?: string;
+  hostId?: number;
   hostRole?: string;
   start?: number;
   ended?: number;
-  people?: { name?: string; unit?: string; joined?: number; left?: number; result?: string }[];
+  people?: { id?: number; name?: string; unit?: string; joined?: number; left?: number; result?: string }[];
   [k: string]: unknown;
 }
 

@@ -13,6 +13,19 @@ import { json, type Call } from './helpers/mockFetch.js';
 
 const ADMIN = '123456789012345678';
 const EVENT_START = Math.floor(Date.now() / 1000) + 3 * 3600;
+const NOW_S = Math.floor(Date.now() / 1000);
+const TRAININGS = [
+  { id: 'tr1', title: 'Section attack drill', pad: 'Parade square A', host: 'Sgt_Osborn', hostId: 42, hostRole: 'Sergeant', start: NOW_S - 86400, ended: NOW_S - 86400 + 2700, people: [
+    { id: 99, name: 'Pte_Target', unit: 'Royal Rifles', joined: NOW_S - 86400, result: 'Pass' },
+    { id: 98, name: 'Pte_Other', unit: '', joined: NOW_S - 86400, left: NOW_S - 86000, result: 'Fail' },
+  ] },
+  { id: 'tr2', title: 'Marksmanship', pad: 'Range', host: 'Lt_French', start: NOW_S - 3 * 86400, ended: NOW_S - 3 * 86400 + 1800, people: [{ id: 98, name: 'Pte_Other', unit: '' }] },
+];
+const ARRESTS = [
+  { t: NOW_S - 3600, who: 'Pte_Target', whoId: 99, by: 'MP_Lawson', charges: ['Teamkilling', 'Insubordination'], minutes: 10, notes: 'Second offence' },
+  { t: NOW_S - 2 * 86400, who: 'Pte_Target', whoId: 99, by: 'MP_Lawson', charges: ['Teamkilling'], minutes: 5 },
+  { t: NOW_S - 3 * 86400, who: 'Pte_Other', whoId: 98, by: 'MP_Price', charges: ['AWOL'], minutes: 3 },
+];
 const EVENTS = [{ id: '4821', title: 'Defence of the Gap', detail: 'Muster at HQ', start: EVENT_START, host: 'Maj_X' }];
 const ARMY = 409406376;
 const ROLES = [
@@ -81,6 +94,8 @@ async function start(over: { bannedUntil?: number; patchStatus?: number; env?: R
           if (key === 'HK1941_AdminLog/recent') return json([{ t: 1_795_700_000, by: 'Sgt_Mod', text: ';kick Pte_Target spamming the radio' }]);
           if (key === 'HK1941_Staff/list') return json({});
           if (key === 'HK1941_Events/list') return json(EVENTS);
+          if (key === 'HK1941_Trainings/recent') return json(TRAININGS);
+          if (key === 'HK1941_MP/log') return json(ARRESTS);
           if (key === 'HK1941_Config/service' && saved) return json(saved);
           if (key === 'HK1941_Bans/u99' && over.bannedUntil !== undefined) return json({ untilT: over.bannedUntil, reason: 'Exploiting', by: 'Maj_X' });
           return json({ error: 'NOT_FOUND' }, 404);
@@ -762,5 +777,119 @@ describe('roles that cover several ranks', () => {
     // next time the rows show what's bound
     const again = await (await req(`/servers/${IDS.guild}?tab=binds&auto=${ARMY}`)).text();
     expect(again.slice(again.indexOf('Roles for several ranks'))).toMatch(/name="c_1_min"[\s\S]*?value="1" selected/);
+  });
+});
+
+describe('event changes while no game server is running', () => {
+  function fakeServices(state: { live: number; answer: boolean }) {
+    const sent: unknown[] = [];
+    const audits: { action: string; ok: boolean; detail?: string }[] = [];
+    const services = {
+      config: { bridge: { acksEnabled: true } },
+      logger: { warn: () => undefined },
+      servers: { list: async () => ({ source: 'heartbeat', servers: Array.from({ length: state.live }, () => ({})) }) },
+      bridge: {
+        send: async (act: string, _by: unknown, args: unknown) => {
+          sent.push({ act, args });
+          return state.answer ? { id: 'm1', ack: { s: 'done', ok: true, m: 'Saved.', eventId: '5150' }, waitedMs: 5 } : { id: 'm1', ack: null, waitedMs: 12000 };
+        },
+      },
+      audit: { record: async (e: { action: string; ok: boolean; detail?: string }) => void audits.push(e) },
+      global: { invalidate: () => undefined },
+      eventSync: { syncSoon: () => undefined },
+    };
+    return { services, sent, audits };
+  }
+  const actor = { d: '1', r: 42, n: 'Maj_Owner', t: 5 };
+  const soon = Math.floor(Date.now() / 1000) + 7200;
+
+  it('waits when no server is up, and goes out when one starts', async () => {
+    const { EventQueue } = await import('../src/game/eventQueue.js');
+    const state = { live: 0, answer: false };
+    const f = fakeServices(state);
+    const q = new EventQueue(f.services as never, null);
+    const r = await q.send('event_add', actor, { start: soon, title: 'Night patrol', detail: '' }, 'ben (dashboard)');
+    expect(r).toMatchObject({ queued: true, done: false });
+    expect(f.sent).toHaveLength(0); // no server, so nothing was even tried
+    expect(await q.deliver()).toBe(0);
+    state.live = 1;
+    state.answer = true;
+    expect(await q.deliver()).toBe(1);
+    expect(await q.list()).toHaveLength(0);
+    expect(f.sent).toEqual([{ act: 'event_add', args: { start: soon, title: 'Night patrol', detail: '' } }]);
+    expect(f.audits.at(-1)).toMatchObject({ action: 'Schedule event (waited for a server)', ok: true });
+  });
+
+  it('keeps it if the server goes away mid-way, and drops events whose time passed', async () => {
+    const { EventQueue } = await import('../src/game/eventQueue.js');
+    const state = { live: 1, answer: false };
+    const f = fakeServices(state);
+    let clock = Date.now();
+    const q = new EventQueue(f.services as never, null, () => clock);
+    await q.send('event_add', actor, { start: soon, title: 'Drill', detail: '' }, 'x');
+    expect(await q.list()).toHaveLength(1); // a server was listed but didn't answer
+    expect(await q.deliver()).toBe(0);
+    expect(await q.list()).toHaveLength(1);
+    clock += 3 * 3600_000;
+    await q.deliver();
+    expect(await q.list()).toHaveLength(0);
+    expect(f.audits.at(-1)?.detail).toContain('start time passed');
+  });
+
+  it('goes straight through when a server answers', async () => {
+    const { EventQueue } = await import('../src/game/eventQueue.js');
+    const f = fakeServices({ live: 2, answer: true });
+    const q = new EventQueue(f.services as never, null);
+    const r = await q.send('event_cancel', actor, { eventId: '4821' }, 'x');
+    expect(r).toMatchObject({ done: true, queued: false });
+    expect(await q.list()).toHaveLength(0);
+  });
+
+  it('the Events page lists what is waiting, and an officer can remove it', async () => {
+    const { req, post, services } = await start();
+    await services.links.linkVerified(ADMIN, { id: 42, name: 'Maj_Owner' }, 'manual');
+    const items = (await services.eventQueue.list()) as unknown[];
+    expect(items).toHaveLength(0);
+    (services.eventQueue as unknown as { items: unknown[] }).items = [
+      { id: 'abc12', act: 'event_add', args: { start: soon, title: 'Gap defence', detail: '' }, actor, byName: 'ben (dashboard)', createdAt: Date.now(), attempts: 0 },
+    ];
+    const page = await (await req('/events')).text();
+    expect(page).toContain('Waiting for a game server');
+    expect(page).toContain('Gap defence (waiting)');
+    await post('/events', { action: 'unqueue', id: 'abc12' });
+    expect(await services.eventQueue.list()).toHaveLength(0);
+  });
+});
+
+describe('trainings and military police pages', () => {
+  it('trainings: the list with hosts, attendance and results, and a filter by member', async () => {
+    const { req } = await start();
+    const page = await (await req('/trainings')).text();
+    expect(page).toContain('Section attack drill');
+    expect(page).toContain('href="/members/42"'); // the host
+    expect(page).toContain('<b>2</b> <small class="muted">attended</small>');
+    expect(page).toContain('1 passed · 1 failed');
+    expect(page).toContain('left early');
+    expect(page).toMatch(/<b>Pte_Target<\/b>|Pte_Target/);
+    const mine = await (await req('/trainings?member=99')).text();
+    expect(mine).toContain('Section attack drill');
+    expect(mine).not.toContain('Marksmanship');
+    expect(mine).toContain('hosted or attended');
+  });
+
+  it('military police: arrests with charges, top lists, a filter by prisoner, and history the game dropped', async () => {
+    const { req, services } = await start();
+    const page = await (await req('/military-police')).text();
+    expect(page).toContain('Second offence');
+    expect(page).toContain('Teamkilling');
+    expect(page).toContain('Arrested more than once');
+    expect(page).toMatch(/Pte_Target<\/a><span class="muted">2 times/);
+    const theirs = await (await req('/military-police?who=98')).text();
+    expect(theirs).toContain('AWOL');
+    expect(theirs).not.toContain('Second offence');
+    // the game's list moves on, the bot's copy keeps everything
+    ARRESTS.splice(0, ARRESTS.length, { t: NOW_S, who: 'Pte_New', whoId: 97, by: 'MP_Price', charges: ['Spawn killing'], minutes: 2 });
+    await services.arrests.refresh();
+    expect((await services.arrests.list()).map((e) => e.who)).toEqual(['Pte_New', 'Pte_Target', 'Pte_Target', 'Pte_Other']);
   });
 });

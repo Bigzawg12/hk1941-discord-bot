@@ -18,6 +18,9 @@ import type { PanelStore } from './posts/panelStore.js';
 import type { PostStore } from './posts/store.js';
 import type { AdminLogArchive } from './game/adminLogArchive.js';
 import type { ActivityTracker } from './game/activity.js';
+import type { EventQueue } from './game/eventQueue.js';
+import type { RecordArchive } from './game/recordArchive.js';
+import type { ArrestLogEntry, TrainingLogEntry } from './roblox/globalData.js';
 import type { ApplicationStore } from './game/applications.js';
 import type { DivisionStore } from './game/divisions.js';
 import type { PromotionLog, PromotionRequests } from './game/promotions.js';
@@ -64,6 +67,11 @@ export interface Services {
   applications: ApplicationStore;
   /** who is active in each group */
   activity: ActivityTracker;
+  /** event changes waiting for a game server */
+  eventQueue: EventQueue;
+  /** growing copies of the game's trainings and military police logs */
+  trainings: RecordArchive<TrainingLogEntry>;
+  arrests: RecordArchive<ArrestLogEntry>;
   /** filled in by the loader */
   commands: Map<string, Command>;
 }

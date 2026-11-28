@@ -22,6 +22,9 @@ import { ServerDirectory } from './roblox/servers.js';
 import { UsersClient } from './roblox/users.js';
 import { AdminLogArchive } from './game/adminLogArchive.js';
 import { ActivityTracker } from './game/activity.js';
+import { EventQueue } from './game/eventQueue.js';
+import { RecordArchive } from './game/recordArchive.js';
+import type { ArrestLogEntry, TrainingLogEntry } from './roblox/globalData.js';
 import { ApplicationStore } from './game/applications.js';
 import { DivisionStore } from './game/divisions.js';
 import { PromotionLog, PromotionRequests } from './game/promotions.js';
@@ -48,6 +51,11 @@ export interface ServiceOverrides {
   applicationsFile?: string | null;
   /** activity history; null = memory only (tests) */
   activityFile?: string | null;
+  /** events waiting for a game server; null = memory only (tests) */
+  eventQueueFile?: string | null;
+  /** copies of the trainings and arrests logs; null = memory only (tests) */
+  trainingsFile?: string | null;
+  arrestsFile?: string | null;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
 }
@@ -97,6 +105,30 @@ export function createServices(config: BotConfig, logger: Logger, overrides: Ser
       overrides.adminLogFile === undefined ? join(config.dataDir, 'admin-log.json') : overrides.adminLogFile,
       overrides.now,
     ),
+    trainings: new RecordArchive<TrainingLogEntry>({
+      read: async () => {
+        global.invalidate('HK1941_Trainings', 'recent');
+        return global.trainings();
+      },
+      key: (e) => String(e.id ?? `${e.start}|${e.host}`),
+      time: (e) => e.start ?? 0,
+      valid: (e): e is TrainingLogEntry => !!e && typeof e === 'object' && typeof (e as TrainingLogEntry).start === 'number',
+      file: overrides.trainingsFile === undefined ? join(config.dataDir, 'trainings.json') : overrides.trainingsFile,
+      max: 5000,
+      now: overrides.now,
+    }),
+    arrests: new RecordArchive<ArrestLogEntry>({
+      read: async () => {
+        global.invalidate('HK1941_MP', 'log');
+        return global.arrestLog();
+      },
+      key: (e) => `${e.t}|${e.whoId ?? e.who}|${e.by}`,
+      time: (e) => e.t ?? 0,
+      valid: (e): e is ArrestLogEntry => !!e && typeof e === 'object' && typeof (e as ArrestLogEntry).t === 'number',
+      file: overrides.arrestsFile === undefined ? join(config.dataDir, 'arrests.json') : overrides.arrestsFile,
+      max: 20_000,
+      now: overrides.now,
+    }),
     promotionLog: new PromotionLog(overrides.promotionLogFile === undefined ? join(config.dataDir, 'promotions.json') : overrides.promotionLogFile),
     promotionRequests: new PromotionRequests(overrides.promotionRequestsFile === undefined ? join(config.dataDir, 'promotion-requests.json') : overrides.promotionRequestsFile),
     applications: new ApplicationStore(overrides.applicationsFile === undefined ? join(config.dataDir, 'applications.json') : overrides.applicationsFile),
@@ -133,8 +165,10 @@ export function createServices(config: BotConfig, logger: Logger, overrides: Ser
     commands: new Map(),
     eventSync: undefined as unknown as EventSync, // set just below: it needs the finished services
     activity: undefined as unknown as ActivityTracker, // set just below too
+    eventQueue: undefined as unknown as EventQueue, // and this
   };
   services.eventSync = new EventSync(services, nowSec);
+  services.eventQueue = new EventQueue(services, overrides.eventQueueFile === undefined ? join(config.dataDir, 'event-queue.json') : overrides.eventQueueFile, overrides.now);
   services.activity = new ActivityTracker(services, overrides.activityFile === undefined ? join(config.dataDir, 'activity.json') : overrides.activityFile, overrides.now);
   return services;
 }
