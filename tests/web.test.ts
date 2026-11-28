@@ -96,6 +96,15 @@ describe('admin dashboard', () => {
     expect(res.headers.get('set-cookie')).toMatch(/HttpOnly; SameSite=Lax/);
   });
 
+  it('gives links a proper preview (title, logo, description) without signing in', async () => {
+    const { req } = await start();
+    const page = await (await req('/login')).text();
+    expect(page).toContain('<meta property="og:title" content="Hong Kong 1941 Staff Dashboard">');
+    expect(page).toContain('<meta property="og:image" content="http://localhost:8080/static/logo.png">');
+    expect(page).toContain('property="og:description"');
+    expect((await req('/static/logo.png')).status).toBe(200);
+  });
+
   it('lets an admin in after Discord sign-in', async () => {
     const { req, signIn } = await start();
     const back = await signIn();

@@ -392,6 +392,30 @@ describe('point values and rank requirements', () => {
   });
 });
 
+
+type Post = (path: string, form: Record<string, string>) => Promise<Response>;
+const ROLE_PERMS: Record<string, string[]> = {
+  admin: ['view', 'groups.all', 'rank.request', 'rank.change', 'rank.approve', 'rank.bulk', 'applications', 'events', 'points', 'groups', 'discord', 'audit'],
+  officer: ['view', 'rank.request', 'events'],
+  viewer: ['view'],
+};
+/** Save a role on its Access page: who gets it automatically, and (by default) its built-in permissions. */
+function setRole(post: Post, id: string, o: { armyRank?: number; staffTier?: number; perms?: string[]; name?: string } = {}) {
+  const perms = o.perms ?? ROLE_PERMS[id] ?? ['view'];
+  return post(`/access/role/${id}`, {
+    action: 'save',
+    name: o.name ?? id[0]!.toUpperCase() + id.slice(1),
+    priority: String(({ admin: 30, officer: 20, viewer: 10 } as Record<string, number>)[id] ?? 15),
+    armyRank: o.armyRank ? String(o.armyRank) : '',
+    staffTier: o.staffTier ? String(o.staffTier) : '',
+    ...Object.fromEntries(perms.map((k) => [`p_${k}`, '1'])),
+  });
+}
+/** Save one person on their Access page. */
+function setPerson(post: Post, id: string, role: string, extra: Record<string, string> = {}) {
+  return post(`/access/person/${id}`, { action: 'save', role, ...extra });
+}
+
 describe('dashboard access levels', () => {
   const OFFICER = '777000000000000001';
 
@@ -402,11 +426,10 @@ describe('dashboard access levels', () => {
     expect(await shut.signIn.text()).toContain('not enough for dashboard access');
   });
 
-  it('officers by army rank: see and change ranks below their own, but not admin pages', async () => {
-    const { as, post, services, patches } = await start();
+  it('officers by army rank ask for promotions; an admin approves them', async () => {
+    const { as, post, req, services, patches } = await start();
     await services.links.linkVerified(OFFICER, { id: 42, name: 'Lt_Officer' }, 'manual');
-    await post('/access', { action: 'rules', officer_rank: '9', officer_tier: '', viewer_rank: '', viewer_tier: '', admin_rank: '', admin_tier: '' });
-    await post(`/groups/${ARMY}`, { action: 'settings', managerRank: '9' }); // Lieutenants and up manage the army group
+    await setRole(post, 'officer', { armyRank: 9 });
     const lt = await as(OFFICER);
     const home = await (await lt.req('/')).text();
     expect(home).toContain('Officer</small>');
@@ -414,10 +437,36 @@ describe('dashboard access levels', () => {
     expect(home).not.toContain('href="/access"');
     expect((await lt.req('/servers')).status).toBe(403);
     expect((await lt.req('/access')).status).toBe(403);
+    expect((await lt.req('/access/role/officer')).status).toBe(403);
     expect(await (await lt.req('/promotions')).text()).not.toContain('pick_99'); // no bulk for officers
     expect((await lt.post('/promotions', { action: 'settings' })).status).toBe(403);
-    expect(await (await lt.req('/members/99')).text()).toContain('name="roleId"');
-    // below their own rank: fine
+    const member = await (await lt.req('/members/99')).text();
+    expect(member).toContain('name="roleId"');
+    expect(member).toContain('Request');
+    // asking doesn't change anything yet
+    await lt.post('/members/99', { action: 'rank', roleId: '3', expectRoleId: '2', reason: 'Good at drill' });
+    expect(patches).toHaveLength(0);
+    const [q] = await services.promotionRequests.list({ status: 'pending' });
+    expect(q).toMatchObject({ userId: 99, toRoleId: 3, byName: 'Lt_Officer', reason: 'Good at drill' });
+    // officers see the request but can't decide it
+    const tab = await (await lt.req('/promotions?tab=requests')).text();
+    expect(tab).toContain('Pte_Target');
+    expect(tab).not.toContain('name="decision"');
+    expect((await lt.post('/promotions', { action: 'decide', id: q!.id, decision: 'approve' })).status).toBe(403);
+    expect(patches).toHaveLength(0);
+    // an approver (here the owner) approves it
+    expect(await (await req('/promotions?tab=requests')).text()).toContain('name="decision"');
+    await post('/promotions', { action: 'decide', id: q!.id, decision: 'approve' });
+    expect(patches).toHaveLength(1);
+    expect((await services.promotionRequests.get(q!.id))?.status).toBe('approved');
+  });
+
+  it('a role with rank.change changes ranks straight away, below their own', async () => {
+    const { as, post, services, patches } = await start();
+    await services.links.linkVerified(OFFICER, { id: 42, name: 'Lt_Officer' }, 'manual');
+    await setRole(post, 'officer', { armyRank: 9, perms: ['view', 'rank.change'] });
+    await post(`/groups/${ARMY}`, { action: 'settings', managerRank: '9' }); // Lieutenants and up manage the army group
+    const lt = await as(OFFICER);
     await lt.post('/members/99', { action: 'rank', roleId: '3', expectRoleId: '2' });
     expect(patches).toHaveLength(1);
     expect((await services.promotionLog.list(99))[0]?.by).toBe('Lt Officer (dashboard)');
@@ -427,16 +476,42 @@ describe('dashboard access levels', () => {
     expect(patches).toHaveLength(1);
   });
 
+  it('custom roles and single permissions per person', async () => {
+    const { as, post, req, services } = await start();
+    await services.links.linkVerified(OFFICER, { id: 42, name: 'Lt_Officer' }, 'manual');
+    const made = await post('/access', { action: 'new-role', name: 'Recruiter' });
+    expect(made.headers.get('location')).toBe('/access/role/recruiter');
+    await setRole(post, 'recruiter', { name: 'Recruiter', perms: ['view', 'applications'] });
+    expect(await (await req('/access')).text()).toContain('Recruiter');
+    await setPerson(post, OFFICER, 'recruiter', { o_events: 'allow', o_view: '' });
+    const rc = await as(OFFICER);
+    const home = await (await rc.req('/')).text();
+    expect(home).toContain('Recruiter</small>');
+    expect(await (await req(`/access/person/${OFFICER}`)).text()).toContain('view, applications, events');
+    // deny takes away what the role gives
+    await setPerson(post, OFFICER, 'admin', { o_discord: 'deny' });
+    const ad = await as(OFFICER);
+    expect((await ad.req('/servers')).status).toBe(403);
+    expect((await ad.req('/audit')).status).toBe(200);
+    // built-in roles can't be deleted; custom ones can
+    await post('/access/role/admin', { action: 'delete', confirm: '1' });
+    expect(await (await req('/access')).text()).toContain('/access/role/admin');
+    await setPerson(post, OFFICER, 'recruiter');
+    await post('/access/role/recruiter', { action: 'delete', confirm: '1' });
+    expect(await (await req('/access')).text()).not.toContain('/access/role/recruiter');
+    expect(await (await as(OFFICER)).signIn.text()).toContain('Blocked by');
+  });
+
   it('a person can be set or blocked by hand', async () => {
     const { as, post, req, services } = await start();
     await services.links.linkVerified(OFFICER, { id: 42, name: 'Lt_Officer' }, 'manual');
-    await post('/access', { action: 'set', discordId: OFFICER, level: '1', note: 'Recruiter' });
+    await setPerson(post, OFFICER, 'viewer', { note: 'Recruiter' });
     expect(await (await req('/access')).text()).toContain('Recruiter');
     const viewer = await as(OFFICER);
     expect(await (await viewer.req('/members/99')).text()).not.toContain('name="roleId"');
     expect((await viewer.post('/members/99', { action: 'rank', roleId: '3', expectRoleId: '2' })).status).toBe(403);
-    await post('/access', { action: 'rules', viewer_rank: '1' });
-    await post('/access', { action: 'set', discordId: OFFICER, level: '0' });
+    await setRole(post, 'viewer', { armyRank: 1 });
+    await setPerson(post, OFFICER, 'none');
     expect(await (await as(OFFICER)).signIn.text()).toContain('Blocked by The Owner');
   });
 });
@@ -447,7 +522,7 @@ describe('per-server checks and the audit log', () => {
   async function adminWithoutOwner(withStaffRole: boolean) {
     const t = await start();
     await t.services.links.linkVerified(IDS.staffUser, { id: 42, name: 'Lt_Officer' }, 'manual');
-    await t.post('/access', { action: 'set', discordId: IDS.staffUser, level: '3' });
+    await setPerson(t.post, IDS.staffUser, 'admin');
     if (withStaffRole) {
       await t.services.guilds.update(IDS.guild, 'test', (s) => {
         s.staffRoles = { [ADMIN_ROLE]: 4 };
@@ -492,7 +567,7 @@ describe('which groups an Officer can change ranks in', () => {
     const { as, post, services, patches } = await start();
     await services.links.linkVerified(OFFICER, { id: 42, name: 'Lt_Officer' }, 'manual');
     await post('/groups', { action: 'add', group: String(DIV) });
-    await post('/access', { action: 'rules', officer_rank: '9' });
+    await setRole(post, 'officer', { armyRank: 9, perms: ['view', 'rank.change'] });
     const lt = await as(OFFICER);
     // the army group has no "who can change ranks here" yet
     expect(await (await lt.req('/members/99')).text()).not.toContain('name="expectRoleId" value="2"');
@@ -500,7 +575,7 @@ describe('which groups an Officer can change ranks in', () => {
     expect(await (await lt.req('/members/99')).text()).toContain('can’t change ranks in this group');
     expect(patches).toHaveLength(0);
     // an owner gives them the division by hand
-    await post('/access', { action: 'set', discordId: OFFICER, level: '2', [`g_${DIV}`]: '1' });
+    await setPerson(post, OFFICER, 'officer', { [`g_${DIV}`]: '1', 'o_rank.change': 'allow' });
     const lt2 = await as(OFFICER);
     expect(await (await lt2.req(`/groups/${DIV}`)).text()).toContain('Change rank');
     expect(await (await lt2.req(`/groups/${ARMY}`)).text()).not.toContain('Change rank');
@@ -590,7 +665,7 @@ describe('limiting what people see to their own groups', () => {
     const { as, post, services } = await start();
     await services.links.linkVerified(OFFICER, { id: 42, name: 'Lt_Officer' }, 'manual');
     await post('/groups', { action: 'add', group: String(DIV) });
-    await post('/access', { action: 'set', discordId: OFFICER, level: '2', [`s_${DIV}`]: '1' });
+    await setPerson(post, OFFICER, 'officer', { [`s_${DIV}`]: '1' });
     const lt = await as(OFFICER);
     const groups = await (await lt.req('/groups')).text();
     expect(groups).toContain('Royal Rifles of Canada');
@@ -608,7 +683,8 @@ describe('limiting what people see to their own groups', () => {
     const { as, post, services } = await start();
     await services.links.linkVerified(OFFICER, { id: 42, name: 'Lt_Officer' }, 'manual');
     await post('/groups', { action: 'add', group: String(DIV) });
-    await post('/access', { action: 'rules', officer_rank: '9', scopeByMembership: '1' });
+    await setRole(post, 'officer', { armyRank: 9 });
+    await post('/access', { action: 'scope', scopeByMembership: '1' });
     const lt = await as(OFFICER); // Lt_Officer is only in the army group
     const groups = await (await lt.req('/groups')).text();
     expect(groups).toContain('Canadian Army 1940s');
@@ -734,7 +810,7 @@ describe('events on the dashboard', () => {
     const { as, post, services } = await start();
     const OFFICER = '777000000000000001';
     await services.links.linkVerified(OFFICER, { id: 42, name: 'Lt_Officer' }, 'manual');
-    await post('/access', { action: 'set', discordId: OFFICER, level: '1' });
+    await setPerson(post, OFFICER, 'viewer');
     const v = await as(OFFICER);
     const page = await (await v.req('/events')).text();
     expect(page).toContain('Defence of the Gap');

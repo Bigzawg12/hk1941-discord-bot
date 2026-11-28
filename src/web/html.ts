@@ -111,18 +111,22 @@ export function utc(ms: number): string {
   return new Date(ms).toISOString().replace('T', ' ').slice(0, 16) + ' UTC';
 }
 
+/** What link previews (Discord, etc.) show under the title. */
+export const SITE_DESCRIPTION = 'Promotions, members, events and records for the Hong Kong 1941 staff team. Sign in with Discord.';
+
 export interface NavCounts {
   approvals?: number;
+  requests?: number;
 }
 
-export function layout(opts: { title: string; session: Session; body: Html; nav?: string; counts?: NavCounts; bare?: boolean; path?: string; refreshSec?: number; level?: number; hide?: string[] }): string {
+export function layout(opts: { title: string; session: Session; body: Html; nav?: string; counts?: NavCounts; bare?: boolean; path?: string; refreshSec?: number; site?: string; perms?: readonly string[]; roleName?: string; hide?: string[] }): string {
   const { session: s } = opts;
   const flash = s.flash;
   s.flash = undefined;
   const light = s.theme === 'light';
-  const lvl = opts.level ?? 4;
-  const item = (href: string, label: string, key: string, count?: number, min = 1) =>
-    lvl < min || opts.hide?.includes(key)
+  const can = (perm?: string) => !perm || !opts.perms || opts.perms.includes(perm);
+  const item = (href: string, label: string, key: string, count?: number, perm?: string) =>
+    !can(perm) || opts.hide?.includes(key)
       ? ''
       : html`<a href="${href}" class="nav-item"${opts.nav === key ? new Html(' aria-current="page"') : ''}><span>${label}</span>${count ? html`<span class="count">${count}</span>` : ''}</a>`;
   const signedIn = !!s.user && !opts.bare;
@@ -136,6 +140,15 @@ export function layout(opts: { title: string; session: Session; body: Html; nav?
 <meta name="color-scheme" content="${light ? 'light' : 'dark'}">
 <title>${opts.title} · Hong Kong 1941 staff</title>
 <link rel="icon" href="/static/logo.png" type="image/png">
+<meta name="description" content="${SITE_DESCRIPTION}">
+<meta name="theme-color" content="#c8102e">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Hong Kong 1941">
+<meta property="og:title" content="Hong Kong 1941 Staff Dashboard">
+<meta property="og:description" content="${SITE_DESCRIPTION}">${opts.site ? html`
+<meta property="og:url" content="${opts.site}/">
+<meta property="og:image" content="${opts.site}/static/logo.png">` : ''}
+<meta name="twitter:card" content="summary">
 <link rel="stylesheet" href="/static/style.css?v=${STYLE_VERSION}">
 </head>
 <body class="${signedIn ? 'app' : 'bare'}">
@@ -146,26 +159,26 @@ ${
   <nav class="nav" aria-label="Main">
     ${item('/', 'Overview', 'home')}
     <div class="nav-section">Unit</div>
-    ${item('/promotions', 'Promotions', 'promotions')}
+    ${item('/promotions', 'Promotions', 'promotions', opts.counts?.requests)}
     ${item('/members', 'Members', 'members')}
     ${item('/groups', 'Groups', 'groups')}
     ${item('/events', 'Events', 'events')}
-    ${lvl >= 3 ? html`<div class="nav-section">Discord</div>` : ''}
-    ${item('/approvals', 'Approvals', 'approvals', opts.counts?.approvals, 3)}
-    ${item('/panels', 'Panels', 'panels', undefined, 3)}
-    ${item('/servers', 'Servers', 'servers', undefined, 3)}
-    ${item('/links', 'Linked accounts', 'links', undefined, 3)}
+    ${can('discord') ? html`<div class="nav-section">Discord</div>` : ''}
+    ${item('/approvals', 'Approvals', 'approvals', opts.counts?.approvals, 'discord')}
+    ${item('/panels', 'Panels', 'panels', undefined, 'discord')}
+    ${item('/servers', 'Servers', 'servers', undefined, 'discord')}
+    ${item('/links', 'Linked accounts', 'links', undefined, 'discord')}
     <div class="nav-section">Records</div>
     ${item('/game-log', 'Game log', 'gamelog')}
     ${item('/trainings', 'Trainings', 'trainings')}
     ${item('/military-police', 'Military police', 'mp')}
-    ${item('/audit', 'Audit log', 'audit', undefined, 3)}
-    ${lvl >= 4 ? html`<div class="nav-section">Settings</div>` : ''}
-    ${item('/access', 'Access', 'access', undefined, 4)}
+    ${item('/audit', 'Audit log', 'audit', undefined, 'audit')}
+    ${can('access') ? html`<div class="nav-section">Settings</div>` : ''}
+    ${item('/access', 'Access', 'access', undefined, 'access')}
   </nav>
   <div class="side-foot">
     <form method="post" action="/theme">${csrfField(s)}<input type="hidden" name="back" value="${opts.path ?? '/'}"><button class="link-btn" name="theme" value="${light ? 'dark' : 'light'}">${light ? 'Dark mode' : 'Light mode'}</button></form>
-    <form method="post" action="/logout" class="me">${csrfField(s)}<img src="${discordAvatar(s.user!)}" alt="" width="28" height="28"><span class="me-name">${s.user!.globalName ?? s.user!.username}<small>${['No access', 'Viewer', 'Officer', 'Admin', 'Owner'][lvl] ?? ''}</small></span><button class="link-btn">Sign out</button></form>
+    <form method="post" action="/logout" class="me">${csrfField(s)}<img src="${discordAvatar(s.user!)}" alt="" width="28" height="28"><span class="me-name">${s.user!.globalName ?? s.user!.username}<small>${opts.roleName ?? ''}</small></span><button class="link-btn">Sign out</button></form>
   </div>
 </aside>`
     : ''
@@ -496,6 +509,13 @@ select.role-pick{min-height:30px;padding:3px 8px;width:auto;min-width:200px;max-
 fieldset.group-picks{border:1px solid var(--line);border-radius:var(--r-sm);padding:10px 14px;margin:8px 0 0;width:100%;display:flex;flex-wrap:wrap;gap:4px 18px}
 fieldset.group-picks legend{font-size:.78rem;font-weight:600;color:var(--ink-2);padding:0 4px}
 fieldset.group-picks .check{margin:0}
+.perm-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:8px}
+.perm{display:flex;gap:10px;align-items:flex-start;padding:9px 11px;border:1px solid var(--line);border-radius:var(--r-sm);cursor:pointer}
+.perm:hover{border-color:var(--line-2)}
+.perm input{margin-top:3px}
+.perm span{display:flex;flex-direction:column;gap:2px}
+.perm b{font-size:.86rem;font-weight:600}
+.perm small{color:var(--muted);font-size:.8rem;line-height:1.35}
 .group-features{display:grid;gap:18px;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));margin-bottom:26px}
 .group-features .card{margin:0}
 .group-feature{display:flex;flex-direction:column;gap:14px}

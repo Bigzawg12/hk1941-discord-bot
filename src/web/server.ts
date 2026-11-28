@@ -10,6 +10,7 @@ import { DEFAULT_POINTS, DEFAULT_RANKS, POINT_FIELDS, type ServiceSettings } fro
 import { computePoints, hours, standing } from '../game/points.js';
 import type { DivisionEntry } from '../game/divisions.js';
 import { decideRequest } from '../commands/nominate.js';
+import type { PromotionRequest } from '../game/promotions.js';
 import { ACTIVE_DAYS, QUIET_DAYS, statusOf, type ActivityStatus } from '../game/activity.js';
 import { canReview, decideApplication } from '../game/applications.js';
 import { assignable, bulkPromote, changeRank, describeBulk, discordNote, nextRole, progressOf, rosterFor, type Roster } from '../game/promotions.js';
@@ -32,7 +33,7 @@ import {
   type PanelDraft,
 } from '../posts/render.js';
 import type { PendingPost } from '../posts/store.js';
-import { approverTier, decideFromDashboard, DEFAULT_APPROVER_TIER } from '../posts/workflow.js';
+import { approverTier, decideFromDashboard, DEFAULT_APPROVER_TIER, newToken } from '../posts/workflow.js';
 import type { GroupInfo, GroupMember, GroupRole } from '../roblox/groups.js';
 import type { FetchLike } from '../roblox/http.js';
 import { profileUrl } from '../roblox/users.js';
@@ -58,7 +59,7 @@ import {
   type Option,
   type Tone,
 } from './html.js';
-import { AccessStore, checkAccess, Level, LEVEL_HINTS, LEVEL_NAMES, levelNeeded, type AccessCheck, type AccessSettings } from './access.js';
+import { AccessStore, checkAccess, isPerm, PERM_HINT, PERM_KEYS, PERMS, permsFor, permsNeeded, type AccessCheck, type AccessSettings, type Perm, type PersonAccess, type RoleDef } from './access.js';
 import { discordMarkdown } from './markdown.js';
 import { describeResult } from '../bridge/client.js';
 import type { StoredAudit } from '../discord/audit.js';
@@ -126,7 +127,7 @@ const startedAt = Date.now();
 /** Game log: read the game again when the page is opened and the copy is older than this. */
 const GAME_LOG_FRESH_MS = 60_000;
 /** Pages a sign-in may return to (never /favicon.ico and the like). */
-const RETURNABLE = /^\/(approvals|promotions|members(\/\d{1,19})?|groups(\/\d{1,15})?|game-log|servers(\/\d{15,25})?|panels(\/new|\/\d{15,25})?|links|access|audit|events|trainings|military-police)?$/;
+const RETURNABLE = /^\/(approvals|promotions|members(\/\d{1,19})?|groups(\/\d{1,15})?|game-log|servers(\/\d{15,25})?|panels(\/new|\/\d{15,25})?|links|access(\/(role|person)\/[a-z0-9-]{1,40})?|audit|events|trainings|military-police)?$/;
 
 function readBody(req: IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -210,11 +211,12 @@ export function createDashboard(deps: DashboardDeps) {
   });
   const accessStore = new AccessStore(deps.accessFile === undefined ? join(services.config.dataDir, 'dashboard-access.json') : deps.accessFile);
   /** Rank changes from the dashboard: owners aren't limited, everyone else only below their own army rank. */
+  const has = (r: Req, perm: Perm) => !!r.access?.perms?.includes(perm);
+  const isOwner = (r: Req) => !!r.access?.owner;
   const actorOf = (r: Req) => {
     const a = r.access!;
-    return a.level >= Level.Owner ? { tier: Tier.Owner } : { tier: a.level >= Level.Admin ? Tier.Administrator : Tier.Moderator, robloxId: a.robloxId };
+    return a.owner ? { tier: Tier.Owner } : { tier: has(r, 'rank.approve') || has(r, 'groups') ? Tier.Administrator : Tier.Moderator, robloxId: a.robloxId };
   };
-  const can = (r: Req, level: Level) => (r.access?.level ?? 0) >= level;
   /**
    * Discord-server checks for everyone but owners: the same staff tier as the Discord commands need,
    * worked out from their roles in that server (Administrator for settings and panels, the server's
@@ -222,7 +224,7 @@ export function createDashboard(deps: DashboardDeps) {
    */
   const guildTierCache = new TtlCache<string, number>(60_000, 2000);
   async function guildTier(r: Req, guildId: string): Promise<number> {
-    if (can(r, Level.Owner)) return Tier.Owner;
+    if (isOwner(r)) return Tier.Owner;
     const id = r.session.user!.id;
     const key = `${id}:${guildId}`;
     const hit = guildTierCache.get(key);
@@ -263,11 +265,11 @@ export function createDashboard(deps: DashboardDeps) {
    */
   /** Groups limited by the Access page: may they see this group at all? */
   const canSee = (r: Req, groupId: number) => !r.access?.scope || r.access.scope.includes(groupId);
-  const notYours = () => new Forbidden(Level.Admin, 'This group isn’t one of yours. An owner can change which groups you see on the Access page.');
+  const notYours = () => new Forbidden('This group isn’t one of yours. An owner can change which groups you see on the Access page.');
 
   async function canManageGroup(r: Req, groupId: number): Promise<boolean> {
-    if (!can(r, Level.Officer) || !canSee(r, groupId)) return false;
-    if (can(r, Level.Admin)) return true;
+    if (!has(r, 'rank.change') || !canSee(r, groupId)) return false;
+    if (has(r, 'groups') || isOwner(r)) return true;
     const person = (await accessStore.get()).people[r.session.user!.id];
     if (person?.groups?.includes(groupId)) return true;
     const entry = await services.divisions.get(groupId);
@@ -277,6 +279,42 @@ export function createDashboard(deps: DashboardDeps) {
   }
   async function needManage(r: Req, groupId: number): Promise<void> {
     if (!(await canManageGroup(r, groupId))) throw new UserFacingError('You can’t change ranks in this group. An owner or admin sets who can, on the group’s Settings tab.');
+  }
+  /** May they ask for a rank change in this group (an approver decides)? */
+  const canRequest = (r: Req, groupId: number) => has(r, 'rank.request') && canSee(r, groupId);
+
+  /** Ask for a rank change from the dashboard. It waits on Promotions → Requests for an approver. */
+  async function requestRank(r: Req, o: { groupId: number; userId: number; roleId: number; expectRoleId?: number; reason?: string }): Promise<PromotionRequest> {
+    const roles = assignable(await services.groups.listRoles(o.groupId));
+    const to = roles.find((x) => x.id === o.roleId);
+    if (!to) throw new UserFacingError('That rank can’t be given out.');
+    const from = await services.groups.rankIn(o.groupId, o.userId, { fresh: true });
+    if (from.rank === 0) throw new UserFacingError('They aren’t in that group.');
+    if (o.expectRoleId !== undefined && from.roleId !== o.expectRoleId) throw new UserFacingError(`Their rank changed in the meantime (now ${from.roleName}).`);
+    if (from.roleId === to.id) throw new UserFacingError(`They are already ${to.name}.`);
+    const open = (await services.promotionRequests.list({ status: 'pending', userId: o.userId })).find((x) => x.groupId === o.groupId && x.toRoleId === to.id);
+    if (open) throw new UserFacingError(`There’s already a request for that, waiting since ${ago(now() - open.createdAt)}.`);
+    const user = await services.users.getById(o.userId).catch(() => null);
+    const by = r.session.user!;
+    const q: PromotionRequest = {
+      id: newToken(),
+      guildId: '',
+      groupId: o.groupId,
+      userId: o.userId,
+      userName: user?.name ?? String(o.userId),
+      fromRoleId: from.roleId,
+      fromName: from.roleName,
+      toRoleId: to.id,
+      toName: to.name,
+      byId: by.id,
+      byName: r.access?.robloxName ?? by.globalName ?? by.username,
+      reason: (o.reason ?? '').trim().slice(0, 300) || 'Requested on the dashboard',
+      createdAt: now(),
+      status: 'pending',
+    };
+    await services.promotionRequests.put(q);
+    await audit(r, 'Promotion requested', `${q.userName} (${q.userId}): ${q.fromName} → ${q.toName} in group ${o.groupId}\n${q.reason}`);
+    return q;
   }
 
   /** Their level, worked out again every few minutes (ranks change). */
@@ -312,10 +350,10 @@ export function createDashboard(deps: DashboardDeps) {
   }
 
   async function page(r: Req, opts: { title: string; nav?: string; body: Html; refreshSec?: number }): Promise<string> {
-    const level = r.access?.level ?? 0;
-    const approvals = level >= Level.Admin ? (await myPending(r)).length : 0;
+    const approvals = has(r, 'discord') ? (await myPending(r)).length : 0;
+    const requests = has(r, 'rank.approve') ? (await services.promotionRequests.list({ status: 'pending' })).filter((q) => canSee(r, q.groupId)).length : 0;
     const hide = canSee(r, services.config.roblox.armyGroupId) ? [] : ['promotions'];
-    return layout({ ...opts, session: r.session, counts: { approvals }, path: r.url.pathname + r.url.search, level, hide });
+    return layout({ ...opts, site: cfg.publicUrl, session: r.session, counts: { approvals, requests }, path: r.url.pathname + r.url.search, perms: r.access?.perms ?? [], roleName: r.access?.roleName, hide });
   }
 
   /** Discord name and avatar; fetches at most `budget.n` users that aren't cached yet. */
@@ -364,6 +402,7 @@ export function createDashboard(deps: DashboardDeps) {
   function loginPage(s: Session, denied: string | false = false): string {
     return layout({
       title: 'Sign in',
+      site: cfg.publicUrl,
       session: s,
       bare: true,
       body: html`<div class="login"><div class="login-card">
@@ -387,7 +426,7 @@ export function createDashboard(deps: DashboardDeps) {
     const [servers, links, pending, log] = await Promise.all([
       services.servers.list().catch(() => ({ source: 'none' as const, servers: [], error: 'unavailable' })),
       services.links.all(),
-      can(r, Level.Admin) ? myPending(r) : Promise.resolve([] as PendingPost[]),
+      has(r, 'discord') ? myPending(r) : Promise.resolve([] as PendingPost[]),
       freshGameLog(),
     ]);
     const players = servers.servers.reduce((n, x) => n + x.players, 0);
@@ -413,14 +452,14 @@ export function createDashboard(deps: DashboardDeps) {
       body: html`${pageHead('Overview', html`${badge(c?.isReady() ? 'Bot online' : 'Bot connecting', c?.isReady() ? 'ok' : 'warn')} <span class="muted">· up ${uptime(Date.now() - startedAt)}</span>`)}
       <div class="stats">
         ${stat(null, 'game', 'ok', servers.servers.length, `live game server${servers.servers.length === 1 ? '' : 's'}`, ` · ${players} playing`)}
-        ${can(r, Level.Admin) ? stat('/approvals', 'inbox', pending.length ? 'warn' : '', pending.length, 'waiting for approval') : ''}
+        ${has(r, 'discord') ? stat('/approvals', 'inbox', pending.length ? 'warn' : '', pending.length, 'waiting for approval') : ''}
         ${stat('/game-log', 'log', 'info', log.filter((e) => e.t >= dayAgo).length, 'game commands today')}
-        ${stat(can(r, Level.Admin) ? '/links' : null, 'link', '', links.length, 'linked accounts')}
-        ${stat(can(r, Level.Admin) ? '/servers' : null, 'server', '', c?.guilds.cache.size ?? '–', 'Discord servers')}
+        ${stat(has(r, 'discord') ? '/links' : null, 'link', '', links.length, 'linked accounts')}
+        ${stat(has(r, 'discord') ? '/servers' : null, 'server', '', c?.guilds.cache.size ?? '–', 'Discord servers')}
       </div>
       <div class="grid-2">
         <div class="stack">
-          ${!can(r, Level.Admin) ? '' : card(
+          ${!has(r, 'discord') ? '' : card(
             'Waiting for approval',
             pending.length
               ? html`<ul class="list">${pending.slice(0, 5).map(
@@ -1051,7 +1090,7 @@ export function createDashboard(deps: DashboardDeps) {
   async function promotionsPage(r: Req): Promise<string> {
     if (!canSee(r, services.config.roblox.armyGroupId)) throw notYours();
     const tabParam = r.url.searchParams.get('tab');
-    const tabs = PROMO_TABS.filter(([k]) => k !== 'settings' || can(r, Level.Admin));
+    const tabs = PROMO_TABS.filter(([k]) => k !== 'settings' || has(r, 'points'));
     const tab: PromoTab = tabs.some(([k]) => k === tabParam) ? (tabParam as PromoTab) : 'queue';
     const group = services.config.roblox.armyGroupId;
     const roles = await services.groups.listRoles(group).catch(() => [] as GroupRole[]);
@@ -1096,18 +1135,20 @@ export function createDashboard(deps: DashboardDeps) {
         <p class="hint">Points are worked out from each soldier’s record, so a change re-scores everyone straight away: in game (live servers within seconds), on /record and here. Officer ranks stay by selection.</p>
       </form>`;
     } else if (tab === 'requests') {
-      const all = await services.promotionRequests.list();
+      const all = (await services.promotionRequests.list()).filter((x) => canSee(r, x.groupId));
       const pending = all.filter((x) => x.status === 'pending');
+      const army = services.config.roblox.armyGroupId;
+      const groupLabel = new Map((await groupViews()).map((g) => [g.groupId, g.name]));
       const decided = all.filter((x) => x.status !== 'pending').slice(0, 25);
       const who = await people(all.map((x) => x.userId));
       const budget = { n: 10 };
       const rows = await Promise.all(
         pending.map(async (q) => html`<tr><td>${who(q.userId)}</td>
-          <td class="nowrap">${q.fromName} → <b>${q.toName}</b></td>
+          <td class="nowrap">${q.fromName} → <b>${q.toName}</b>${q.groupId !== army ? html`<br><small class="muted">${groupLabel.get(q.groupId) ?? q.groupId}</small>` : ''}</td>
           <td>${faceHtml(await face(q.byId, budget), q.byName)}</td>
           <td class="wrap">${q.reason}</td>
           <td class="nowrap">${ago(now() - q.createdAt)}</td>
-          <td>${!can(r, Level.Admin) ? '' : html`<form method="post" action="/promotions" class="inline-rank">${csrfField(r.session)}<input type="hidden" name="action" value="decide"><input type="hidden" name="id" value="${q.id}">
+          <td>${!has(r, 'rank.approve') ? '' : html`<form method="post" action="/promotions" class="inline-rank">${csrfField(r.session)}<input type="hidden" name="action" value="decide"><input type="hidden" name="id" value="${q.id}">
             <input name="note" maxlength="300" placeholder="Note (optional)" aria-label="Note">
             <button class="ok sm" name="decision" value="approve">Approve</button><button class="danger sm" name="decision" value="reject">Reject</button></form>`}</td></tr>`),
       );
@@ -1115,7 +1156,7 @@ export function createDashboard(deps: DashboardDeps) {
         null,
         pending.length
           ? html`<div class="table-wrap"><table><thead><tr><th>Member</th><th>Change</th><th>Asked by</th><th>Reason</th><th>Waiting</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`
-          : empty('No requests waiting', 'Staff ask for promotions with /nominate in Discord. They show here and in the approval channel.'),
+          : empty('No requests waiting', 'Requests made on a member’s page, a group’s Members tab, or with /nominate in Discord show here.'),
         { flush: pending.length > 0 },
       )}
       ${
@@ -1181,7 +1222,7 @@ export function createDashboard(deps: DashboardDeps) {
       const s = await rosterNow(null);
       status = scanStatus(null, s);
       refresh = s.updating && !s.roster;
-      const manageArmy = await canManageGroup(r, group);
+      const manageArmy = (await canManageGroup(r, group)) || canRequest(r, group);
       const ready = (s.roster?.entries ?? []).filter((e) => e.eligible && e.next).sort((a, b) => a.rank - b.rank || b.points - a.points);
       const who = await people(ready.map((e) => e.userId));
       const links = await services.links.all();
@@ -1191,7 +1232,7 @@ export function createDashboard(deps: DashboardDeps) {
         ready.map(async (e) => {
           const to = nextRole(roles, e.rank);
           const l = linkOf.get(e.userId);
-          return html`<tr><td class="pick">${to && can(r, Level.Admin) ? html`<input type="checkbox" name="pick_${e.userId}" value="${e.roleId}:${to.id}" aria-label="Pick ${e.userId}">` : ''}</td><td>${who(e.userId)}</td>
+          return html`<tr><td class="pick">${to && has(r, 'rank.bulk') ? html`<input type="checkbox" name="pick_${e.userId}" value="${e.roleId}:${to.id}" aria-label="Pick ${e.userId}">` : ''}</td><td>${who(e.userId)}</td>
             <td class="nowrap">${e.roleName} → <b>${to?.name ?? e.next!.next}</b></td>
             <td class="nowrap">${e.points} <small class="muted">/ ${e.next!.points}</small></td>
             <td class="nowrap">${e.trainings} <small class="muted">/ ${e.next!.trainings}</small></td>
@@ -1204,7 +1245,7 @@ export function createDashboard(deps: DashboardDeps) {
         ready.length
           ? html`<form method="post" action="/promotions">${csrfField(r.session)}<input type="hidden" name="action" value="bulk">
             <div class="table-wrap"><table><thead><tr><th class="pick"></th><th>Member</th><th>Promotion</th><th>Points</th><th>Trainings</th><th>Discord</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>
-            ${can(r, Level.Admin) ? html`<div class="pager"><span class="muted">${ready.length} ready · tick people, then promote them all at once (up to ${BULK_MAX}).</span><span class="btn-row"><input name="reason" maxlength="200" placeholder="Reason (optional)" aria-label="Reason" class="bulk-reason"><button>Promote ticked</button></span></div>` : ''}</form>`
+            ${has(r, 'rank.bulk') ? html`<div class="pager"><span class="muted">${ready.length} ready · tick people, then promote them all at once (up to ${BULK_MAX}).</span><span class="btn-row"><input name="reason" maxlength="200" placeholder="Reason (optional)" aria-label="Reason" class="bulk-reason"><button>Promote ticked</button></span></div>` : ''}</form>`
           : s.roster
             ? empty('Nobody is ready right now', 'Members show up here once they have the points and trainings for their next rank.')
             : empty('Checking the group…', 'Reading everyone’s service record. This page refreshes by itself.'),
@@ -1258,7 +1299,9 @@ export function createDashboard(deps: DashboardDeps) {
     }
     if (r.form.action === 'decide') {
       const approve = r.form.decision === 'approve';
-      const q = await decideRequest(services, deps.client(), r.form.id ?? '', { approve, byName, byDiscordId: by.id, tier: actorOf(r).tier, robloxId: r.access!.robloxId, note: r.form.note, dashboard: true });
+      const target = await services.promotionRequests.get(r.form.id ?? '');
+      if (target && !canSee(r, target.groupId)) throw notYours();
+      const q = await decideRequest(services, deps.client(), r.form.id ?? '', { approve, byName, byDiscordId: by.id, tier: isOwner(r) ? Tier.Owner : Tier.Administrator, robloxId: r.access!.robloxId, note: r.form.note, dashboard: true });
       flash(r.session, 'ok', approve ? `Approved: ${q.userName} is now ${q.toName}.` : `Rejected. ${q.byName} has been told.`);
       return new Redirect('/promotions?tab=requests');
     }
@@ -1326,7 +1369,7 @@ export function createDashboard(deps: DashboardDeps) {
     if (!user) throw new UserFacingError('There is no Roblox user with that ID.');
     if (r.access?.scope) {
       const theirs = await services.groups.userRanks(id).catch(() => []);
-      if (!theirs.some((g) => g.rank > 0 && canSee(r, g.groupId))) throw new Forbidden(Level.Admin, 'They aren’t in any of your groups.');
+      if (!theirs.some((g) => g.rank > 0 && canSee(r, g.groupId))) throw new Forbidden('They aren’t in any of your groups.');
     }
     const armyVisible = canSee(r, services.config.roblox.armyGroupId);
     const group = services.config.roblox.armyGroupId;
@@ -1367,13 +1410,16 @@ export function createDashboard(deps: DashboardDeps) {
     // promotion
     const options = assignable(roles).map((x) => ({ value: String(x.id), label: `${x.rank} · ${x.name}` }));
     const pick = proposed ?? to;
-    const promoForm = !(await canManageGroup(r, group))
+    const direct = await canManageGroup(r, group);
+    const asking = !direct && canRequest(r, group);
+    const promoForm = !direct && !asking
       ? ''
       : rank?.rank
       ? html`<form method="post" action="/members/${id}" class="row">${csrfField(r.session)}<input type="hidden" name="action" value="rank"><input type="hidden" name="expectRoleId" value="${rank.roleId}">
           ${field('New rank', 'roleId', select('roleId', options, pick ? String(pick.id) : undefined, { none: null }))}
-          ${field('Reason (for the audit log)', 'reason', html`<input id="reason" name="reason" maxlength="200" placeholder="Optional">`)}
-          <button>${proposed ? `Promote to ${proposed.name}` : 'Change rank'}</button></form>`
+          ${field(asking ? 'Reason (the approver sees it)' : 'Reason (for the audit log)', 'reason', html`<input id="reason" name="reason" maxlength="200" placeholder="${asking ? 'Why they should get it' : 'Optional'}">`)}
+          <button>${asking ? (proposed ? `Request ${proposed.name}` : 'Request rank change') : proposed ? `Promote to ${proposed.name}` : 'Change rank'}</button></form>
+          ${asking ? html`<p class="hint">An approver decides on the Promotions page (Requests tab).</p>` : ''}`
       : html`<p class="muted">They need to join the army group before they can be given a rank.</p>`;
     const promo = card(
       'Promotion',
@@ -1499,7 +1545,7 @@ export function createDashboard(deps: DashboardDeps) {
     const views = (await groupViews()).filter((g) => g.groupId !== army && canSee(r, g.groupId));
     if (!views.length) return '';
     const theirs = await services.groups.userRanks(id).catch(() => []);
-    const manage = new Map(await Promise.all(views.map(async (g) => [g.groupId, await canManageGroup(r, g.groupId)] as const)));
+    const manage = new Map(await Promise.all(views.map(async (g) => [g.groupId, (await canManageGroup(r, g.groupId)) || canRequest(r, g.groupId)] as const)));
     const rows = await Promise.all(
       views.map(async (g) => {
         const mine = theirs.find((x) => x.groupId === g.groupId);
@@ -1518,8 +1564,14 @@ export function createDashboard(deps: DashboardDeps) {
 
   async function memberAction(r: Req, id: number): Promise<void> {
     if (r.form.action !== 'rank') throw new UserFacingError('Unknown action.');
-    if (!canSee(r, services.config.roblox.armyGroupId)) throw notYours();
-    await needManage(r, services.config.roblox.armyGroupId);
+    const army = services.config.roblox.armyGroupId;
+    if (!canSee(r, army)) throw notYours();
+    if (!(await canManageGroup(r, army))) {
+      if (!canRequest(r, army)) await needManage(r, army);
+      const q = await requestRank(r, { groupId: army, userId: id, roleId: Number(r.form.roleId), expectRoleId: r.form.expectRoleId ? Number(r.form.expectRoleId) : undefined, reason: r.form.reason });
+      flash(r.session, 'ok', `Requested: ${q.userName} ${q.fromName} → ${q.toName}. An approver decides on Promotions → Requests.`);
+      return;
+    }
     const by = r.session.user!;
     const change = await changeRank(services, {
       client: deps.client(),
@@ -1588,7 +1640,7 @@ export function createDashboard(deps: DashboardDeps) {
 
   async function groupsPage(r: Req): Promise<string> {
     const views = (await groupViews()).filter((g) => canSee(r, g.groupId));
-    const admin = can(r, Level.Admin);
+    const admin = has(r, 'groups');
     const top = views.filter((g) => g.isMain || g.isArmy).sort((a, b) => Number(b.isMain) - Number(a.isMain));
     const divisions = views.filter((g) => !g.isMain && !g.isArmy).sort((a, b) => a.name.localeCompare(b.name));
     const total = (list: GroupView[]) => list.reduce((n, g) => n + (g.info?.memberCount ?? 0), 0);
@@ -1639,12 +1691,13 @@ export function createDashboard(deps: DashboardDeps) {
     if (!g) throw new NotFound();
     if (!canSee(r, groupId)) throw notYours();
     const tabParam = r.url.searchParams.get('tab');
-    const groupTabs = GROUP_TABS.filter(([k]) => k !== 'settings' || can(r, Level.Admin));
+    const groupTabs = GROUP_TABS.filter(([k]) => k !== 'settings' || has(r, 'groups'));
     const tab: GroupTab = groupTabs.some(([k]) => k === tabParam) ? (tabParam as GroupTab) : 'members';
     const roles = await services.groups.listRoles(groupId).catch(() => [] as GroupRole[]);
     const roleName = (id: number) => roles.find((x) => x.id === id)?.name ?? `Role ${id}`;
     const give = assignable(roles);
-    const manageHere = await canManageGroup(r, groupId);
+    const changeHere = await canManageGroup(r, groupId);
+    const manageHere = changeHere || canRequest(r, groupId);
     let content: Html;
     let refresh = false;
 
@@ -1669,7 +1722,7 @@ export function createDashboard(deps: DashboardDeps) {
       const chips = html`<nav class="chips" aria-label="Status"><a href="${qs('')}"${!statusWant ? new Html(' aria-current="page"') : ''}>Everyone <small>${act.members.length}</small></a>${(['inactive', 'quiet', 'active', 'none'] as const).map((k) => html`<a href="${qs(k)}"${statusWant === k ? new Html(' aria-current="page"') : ''}>${STATUS[k][0]} <small>${counts[k]}</small></a>`)}</nav>`;
       refresh = running && !act.checkedAt;
       content = html`<div class="activity-head"><span class="muted">${running ? 'Checking everyone’s records now…' : act.checkedAt ? `Checked ${ago(now() - act.checkedAt)}. Checked again every day.` : 'Not checked yet.'} Active = played in the last ${ACTIVE_DAYS} days, quiet = in the last ${QUIET_DAYS}, inactive = longer.</span>
-        ${manageHere || can(r, Level.Admin) ? html`<form method="post" action="/groups/${groupId}">${csrfField(r.session)}<input type="hidden" name="action" value="activity-check"><button class="secondary sm"${running ? new Html(' disabled') : ''}>Check now</button></form>` : ''}</div>
+        ${changeHere || has(r, 'groups') ? html`<form method="post" action="/groups/${groupId}">${csrfField(r.session)}<input type="hidden" name="action" value="activity-check"><button class="secondary sm"${running ? new Html(' disabled') : ''}>Check now</button></form>` : ''}</div>
         ${chips}
         ${card(
           null,
@@ -1686,7 +1739,7 @@ export function createDashboard(deps: DashboardDeps) {
           { flush: shown.length > 0 },
         )}`;
     } else if (tab === 'applications') {
-      const reviewer = await canReview(services, groupId, { tier: actorOf(r).tier, robloxId: r.access?.robloxId });
+      const reviewer = await canReview(services, groupId, { tier: isOwner(r) || has(r, 'applications') ? Tier.Administrator : 0, robloxId: r.access?.robloxId });
       const set = g.entry?.applications;
       const all = await services.applications.list({ groupId });
       const pending = all.filter((a) => a.status === 'pending');
@@ -1712,7 +1765,7 @@ export function createDashboard(deps: DashboardDeps) {
           </div></section>`),
       );
       // settings: officers who manage the group, and admins
-      const manage = await canManageGroup(r, groupId);
+      const manage = has(r, 'applications') || (await canManageGroup(r, groupId));
       const guildIds = new Set<string>([...(await myGuilds(r)).map((x) => x.id), ...(g.entry?.guildId ? [g.entry.guildId] : [])]);
       const chOptions: Option[] = [...guildIds].flatMap((gid) => {
         const guild = deps.client()?.guilds.cache.get(gid);
@@ -1804,7 +1857,7 @@ export function createDashboard(deps: DashboardDeps) {
             <td class="nowrap">${m.joinedAt ? new Date(m.joinedAt).toISOString().slice(0, 10) : '–'}</td>
             <td>${l ? faceHtml(await face(l.discordId, budget)) : badge('Not linked', 'muted')}</td>
             <td>${!manageHere ? '' : html`<form method="post" action="/groups/${groupId}" class="inline-rank">${csrfField(r.session)}<input type="hidden" name="action" value="rank"><input type="hidden" name="userId" value="${m.userId}"><input type="hidden" name="expectRoleId" value="${m.roleId}"><input type="hidden" name="back" value="${back}">
-              ${select('roleId', give.map((x) => ({ value: String(x.id), label: `${x.rank} · ${x.name}` })), String(m.roleId), { none: null, id: `role-${m.userId}` })}<button class="secondary sm">Set</button></form>`}</td></tr>`;
+              ${select('roleId', give.map((x) => ({ value: String(x.id), label: `${x.rank} · ${x.name}` })), String(m.roleId), { none: null, id: `role-${m.userId}` })}<button class="secondary sm">${changeHere ? 'Set' : 'Request'}</button></form>`}</td></tr>`;
         }),
       );
       const qs = (p: Record<string, string | undefined>) => {
@@ -1822,7 +1875,7 @@ export function createDashboard(deps: DashboardDeps) {
         error
           ? empty('Couldn’t read the members', error.slice(0, 200))
           : list.members.length
-            ? html`<div class="table-wrap"><table><thead><tr><th>Member</th><th>Rank</th><th>Joined</th><th>Discord</th><th>${manageHere ? 'Change rank' : ''}</th></tr></thead><tbody>${rows}</tbody></table></div>
+            ? html`<div class="table-wrap"><table><thead><tr><th>Member</th><th>Rank</th><th>Joined</th><th>Discord</th><th>${changeHere ? 'Change rank' : manageHere ? 'Request a rank' : ''}</th></tr></thead><tbody>${rows}</tbody></table></div>
               <div class="pager"><span class="muted">${roleId ? `${roleName(roleId)} · ` : ''}${list.members.length} shown</span><span class="btn-row">${after ? html`<a class="btn sm secondary" href="${qs({ role: roleId ? String(roleId) : undefined })}">First page</a>` : ''}${list.nextPageToken ? html`<a class="btn sm secondary" href="${qs({ role: roleId ? String(roleId) : undefined, after: list.nextPageToken })}">Next page</a>` : ''}</span></div>`
             : empty('Nobody here', roleId ? 'Nobody holds this rank.' : 'This group has no members the bot can see.'),
         { flush: list.members.length > 0 },
@@ -1835,7 +1888,7 @@ export function createDashboard(deps: DashboardDeps) {
       refreshSec: refresh ? 5 : undefined,
       body: html`<header class="page-head"><div class="server-top">${groupIcon(g, 56)}<div><h1>${g.name}</h1>
         <p class="sub">${groupKind(g)}${g.info ? ` · ${g.info.memberCount.toLocaleString('en-GB')} members` : ''} · <a href="/groups">All groups</a>${g.isArmy ? html` · <a href="/promotions">Points-ladder promotions</a>` : ''}</p></div></div>
-        <div class="actions">${groupLinks(g, can(r, Level.Admin))}</div></header>
+        <div class="actions">${groupLinks(g, has(r, 'discord'))}</div></header>
       ${g.error ? html`<div class="flash bad">Couldn't read this group from Roblox: ${g.error.slice(0, 160)}</div>` : ''}
       <p class="muted small-note">Rank changes here: ${g.entry?.managerRank ? `dashboard Officers with ${roles.find((x) => x.rank === g.entry!.managerRank)?.name ?? `rank ${g.entry.managerRank}`} or higher in this group, and Admins` : 'dashboard Admins only'}${manageHere ? ' · you can' : ''}.</p>
       <nav class="tabs" aria-label="Group">${groupTabs.map(([k, label]) => html`<a href="/groups/${groupId}?tab=${k}"${k === tab ? new Html(' aria-current="page"') : ''}>${label}</a>`)}</nav>
@@ -1868,7 +1921,14 @@ export function createDashboard(deps: DashboardDeps) {
     if (groupId !== army && !entry) throw new NotFound();
     const base: DivisionEntry = entry ?? { groupId, addedAt: now(), addedBy: byName };
     if (f.action === 'rank') {
-      await needManage(r, groupId);
+      const back = f.back ?? '';
+      const backTo = back.startsWith(`/groups/${groupId}`) || /^\/members\/\d{1,19}$/.test(back) ? back : `/groups/${groupId}`;
+      if (!(await canManageGroup(r, groupId))) {
+        if (!canRequest(r, groupId)) await needManage(r, groupId);
+        const q = await requestRank(r, { groupId, userId: Number(f.userId), roleId: Number(f.roleId), expectRoleId: f.expectRoleId ? Number(f.expectRoleId) : undefined, reason: f.reason });
+        flash(r.session, 'ok', `Requested: ${q.userName} ${q.fromName} → ${q.toName}. An approver decides on Promotions → Requests.`);
+        return backTo;
+      }
       const change = await changeRank(services, {
       client: deps.client(),
         groupId,
@@ -1879,11 +1939,10 @@ export function createDashboard(deps: DashboardDeps) {
         audit: { actorId: by.id, actorName: `${byName} (dashboard)` },
       });
       flash(r.session, 'ok', `${change.user?.name ?? f.userId} is now ${change.to.name} (was ${change.from.roleName}). ${discordNote(change)}`);
-      const back = f.back ?? '';
-      return back.startsWith(`/groups/${groupId}`) || /^\/members\/\d{1,19}$/.test(back) ? back : `/groups/${groupId}`;
+      return backTo;
     }
     if (f.action === 'activity-check') {
-      if (!(await canManageGroup(r, groupId)) && !can(r, Level.Admin)) throw new UserFacingError('Only officers who manage this group can start a check.');
+      if (!(await canManageGroup(r, groupId)) && !has(r, 'groups')) throw new UserFacingError('Only officers who manage this group can start a check.');
       services.activity.refreshGroup(groupId).catch((err) => services.logger.warn({ err, groupId }, 'activity check failed'));
       flash(r.session, 'ok', 'Checking everyone’s records. It takes a moment for a big group.');
       return `/groups/${groupId}?tab=activity`;
@@ -1894,7 +1953,7 @@ export function createDashboard(deps: DashboardDeps) {
         accept,
         byName,
         byDiscordId: by.id,
-        tier: actorOf(r).tier,
+        tier: isOwner(r) || has(r, 'applications') ? Tier.Administrator : 0,
         robloxId: r.access?.robloxId,
         note: f.note,
         dashboard: true,
@@ -1903,7 +1962,7 @@ export function createDashboard(deps: DashboardDeps) {
       return `/groups/${groupId}?tab=applications`;
     }
     if (f.action === 'apps-settings') {
-      await needManage(r, groupId);
+      if (!has(r, 'applications')) await needManage(r, groupId);
       const questions = (f.questions ?? '')
         .split(/\r?\n/)
         .map((q) => q.trim())
@@ -2144,7 +2203,7 @@ export function createDashboard(deps: DashboardDeps) {
   async function editPanelPage(r: Req, messageId: string, v?: PanelValues, error?: string): Promise<string> {
     const rec = await services.panels.get(messageId);
     if (!rec) throw new NotFound();
-    if (!(await canInGuild(r, rec.guildId, Tier.Administrator))) throw new Forbidden(Level.Owner, 'This needs Administrator (4) in that Discord server.');
+    if (!(await canInGuild(r, rec.guildId, Tier.Administrator))) throw new Forbidden('This needs Administrator (4) in that Discord server.');
     const guild = guildOr404(rec.guildId);
     const msg = await fetchPanelMessage(client(), rec.guildId, rec.channelId, messageId);
     if (!msg) {
@@ -2530,7 +2589,7 @@ export function createDashboard(deps: DashboardDeps) {
         action: html`<span class="btn-row"><a class="btn sm secondary" href="/events?month=${monthKey(year, month - 1)}">Previous</a><a class="btn sm secondary" href="/events">This month</a><a class="btn sm secondary" href="/events?month=${monthKey(year, month + 1)}">Next</a></span>`,
       },
     );
-    const officer = can(r, Level.Officer);
+    const officer = has(r, 'events');
     const live = servers.servers.length;
     const list = card(
       'Upcoming',
@@ -2826,7 +2885,7 @@ export function createDashboard(deps: DashboardDeps) {
   /** Entries this person may see (owners: all; admins: their servers, plus ones not tied to a server), filtered. */
   async function auditRows(r: Req, f: AuditFilter): Promise<StoredAudit[]> {
     const all = await services.audit.list();
-    const mine = can(r, Level.Owner) ? null : new Set((await myGuilds(r)).map((g) => g.id));
+    const mine = isOwner(r) ? null : new Set((await myGuilds(r)).map((g) => g.id));
     const q = f.q.toLowerCase();
     return all.filter(
       (e) =>
@@ -2929,112 +2988,302 @@ export function createDashboard(deps: DashboardDeps) {
     return new Raw(lines.join('\r\n') + '\r\n', 'text/csv; charset=utf-8', { 'content-disposition': 'attachment; filename="hk1941-audit-log.csv"' });
   }
 
-  // ---------- access (owners only) ----------
+  // ---------- access: roles, people and permissions ----------
 
-  const LEVEL_OPTIONS: Option[] = ([0, 1, 2, 3] as const).map((l) => ({ value: String(l), label: LEVEL_NAMES[l] }));
   const STAFF_OPTIONS: Option[] = ([1, 2, 3, 4, 5] as const).map((t) => ({ value: String(t), label: `${t} · ${TIER_NAMES[t]} and up` }));
+  const ruleText = (role: RoleDef, ranks: GroupRole[]) => {
+    const parts: string[] = [];
+    if (role.rule?.armyRank) parts.push(`${ranks.find((x) => x.rank === role.rule!.armyRank)?.name ?? `Rank ${role.rule.armyRank}`} and up`);
+    if (role.rule?.staffTier) parts.push(`staff tier ${role.rule.staffTier}+`);
+    return parts.join(' or ');
+  };
+  const slug = (name: string) =>
+    name
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '')
+      .slice(0, 30) || 'role';
+
+  async function accessRoute(r: Req): Promise<string | Redirect> {
+    const path = r.url.pathname;
+    const roleMatch = /^\/access\/role\/([a-z0-9-]{1,40})$/.exec(path);
+    const personMatch = /^\/access\/person\/(\d{15,25})$/.exec(path);
+    if (r.method !== 'POST') {
+      if (roleMatch) return accessRolePage(r, roleMatch[1]!);
+      if (personMatch) return accessPersonPage(r, personMatch[1]!);
+      if (path === '/access') return accessPage(r);
+      throw new NotFound();
+    }
+    let back = path;
+    try {
+      if (roleMatch) back = await accessRoleAction(r, roleMatch[1]!);
+      else if (personMatch) back = await accessPersonAction(r, personMatch[1]!);
+      else if (path === '/access') back = await accessAction(r);
+      else throw new NotFound();
+    } catch (err) {
+      if (!(err instanceof UserFacingError)) throw err;
+      flash(r.session, 'bad', err.message);
+    }
+    return new Redirect(back);
+  }
 
   async function accessPage(r: Req): Promise<string> {
     const settings = await accessStore.get();
-    const roles = (await services.groups.listRoles(services.config.roblox.armyGroupId).catch(() => [] as GroupRole[])).filter((x) => x.rank > 0);
-    const rankOptions: Option[] = roles.map((x) => ({ value: String(x.rank), label: `${x.rank} · ${x.name} and up` }));
-    const ruleRow = (key: 'viewer' | 'officer' | 'admin', level: Level) => {
-      const rule = settings.rules[key] ?? {};
-      return html`<tr><td><b>${LEVEL_NAMES[level]}</b><br><small class="muted">${LEVEL_HINTS[level]}</small></td>
-        <td>${select(`${key}_rank`, rankOptions, rule.armyRank ? String(rule.armyRank) : undefined, { none: '— off —' })}</td>
-        <td>${select(`${key}_tier`, STAFF_OPTIONS, rule.staffTier ? String(rule.staffTier) : undefined, { none: '— off —' })}</td></tr>`;
-    };
-    const budget = { n: 15 };
+    const ranks = (await services.groups.listRoles(services.config.roblox.armyGroupId).catch(() => [] as GroupRole[])).filter((x) => x.rank > 0);
+    const roles = [...settings.roles].sort((a, b) => b.priority - a.priority);
     const groupNames = new Map((await groupViews()).map((g) => [g.groupId, g.name]));
+    const budget = { n: 15 };
     const people = await Promise.all(
       Object.entries(settings.people)
-        .sort((a, b) => b[1].level - a[1].level)
+        .sort((a, b) => (roles.findIndex((x) => x.id === a[1].role) + 1 || 99) - (roles.findIndex((x) => x.id === b[1].role) + 1 || 99))
         .map(async ([id, p]) => {
           const link = await services.links.get(id).catch(() => null);
+          const role = settings.roles.find((x) => x.id === p.role);
+          const extras = [
+            ...(p.allow ?? []).map((x) => `+${x}`),
+            ...(p.deny ?? []).map((x) => `−${x}`),
+          ];
           return html`<tr><td>${faceHtml(await face(id, budget), html`<code>${id}</code>`)}</td>
             <td>${link ? html`<a href="/members/${link.robloxId}">${link.robloxName}</a>` : html`<span class="muted">not linked</span>`}</td>
-            <td>${badge(LEVEL_NAMES[p.level], p.level === 0 ? 'bad' : p.level >= 3 ? 'accent' : 'muted')}${p.note ? html` <small class="muted">${p.note}</small>` : ''}${p.scope?.length ? html`<br><small class="muted">Only sees: ${p.scope.map((id) => groupNames.get(id) ?? id).join(', ')}</small>` : ''}${p.groups?.length ? html`<br><small class="muted">Also manages: ${p.groups.map((id) => groupNames.get(id) ?? id).join(', ')}</small>` : ''}</td>
+            <td>${p.role === 'none' ? badge('Blocked', 'bad') : badge(role?.name ?? p.role, 'accent')}${p.note ? html`<br><small class="muted">${p.note}</small>` : ''}</td>
+            <td class="wrap">${extras.length ? html`<code>${extras.join(' ')}</code>` : html`<span class="muted">–</span>`}${p.scope?.length ? html`<br><small class="muted">Only sees: ${p.scope.map((g) => groupNames.get(g) ?? g).join(', ')}</small>` : ''}${p.groups?.length ? html`<br><small class="muted">Also manages: ${p.groups.map((g) => groupNames.get(g) ?? g).join(', ')}</small>` : ''}</td>
             <td class="nowrap muted">${p.by} · ${ago(now() - p.at)}</td>
-            <td class="right"><form method="post" action="/access">${csrfField(r.session)}<input type="hidden" name="action" value="unset"><input type="hidden" name="discordId" value="${id}"><button class="secondary sm">Remove</button></form></td></tr>`;
+            <td class="right"><a class="btn sm secondary" href="/access/person/${id}">Edit</a></td></tr>`;
         }),
     );
     const owners = await Promise.all(cfg.adminIds.map(async (id) => faceHtml(await face(id, budget))));
-    const groupsList = await groupViews();
     return page(r, {
       title: 'Access',
       nav: 'access',
-      body: html`${pageHead('Access', 'Who can sign in to the dashboard, and what they can do. Everyone signs in with Discord and needs a linked Roblox account (/verify). Levels are checked again every few minutes, so a promotion or demotion carries over.')}
+      body: html`${pageHead('Access', 'Who can sign in to the dashboard and what they can do. Everyone signs in with Discord and needs a linked Roblox account (/verify). Access is checked again every few minutes, so rank changes carry over.')}
       ${card(
-        'Levels',
-        html`<div class="table-wrap"><table><tbody>${([1, 2, 3, 4] as const).map((l) => html`<tr><td class="nowrap"><b>${LEVEL_NAMES[l]}</b></td><td>${LEVEL_HINTS[l]}</td></tr>`)}</tbody></table></div>
-        <p class="hint">Officers and admins can only change ranks below their own army rank, to ranks below it. Owners: ${owners} (set by DASHBOARD_ADMIN_IDS on the server).</p>`,
-      )}
-      ${card(
-        'Who gets in automatically',
-        html`<form method="post" action="/access">${csrfField(r.session)}<input type="hidden" name="action" value="rules">
-          <div class="table-wrap"><table><thead><tr><th>Level</th><th>Army rank (linked account)</th><th>Or in-game staff tier</th></tr></thead><tbody>
-            ${ruleRow('admin', Level.Admin)}${ruleRow('officer', Level.Officer)}${ruleRow('viewer', Level.Viewer)}
-          </tbody></table></div>
-          <p class="hint">The highest level whose rule they meet wins. Leave everything off to keep the dashboard to the owners and the people below.</p>
-          <label class="check"><input type="checkbox" name="scopeByMembership" value="1"${settings.scopeByMembership ? new Html(' checked') : ''}> Viewers and Officers only see the groups they’re a member of on Roblox (unless their own list below says otherwise)</label>
-          <div class="btn-row"><button>Save rules</button></div></form>`,
+        'Roles',
+        html`<div class="table-wrap"><table><thead><tr><th>Role</th><th>Can</th><th>Given automatically to</th><th class="num">Priority</th><th></th></tr></thead><tbody>
+          ${roles.map(
+            (role) => html`<tr><td><b>${role.name}</b>${role.builtIn ? html` <small class="muted">built in</small>` : ''}</td>
+              <td class="wrap"><small>${role.perms.length ? role.perms.join(', ') : html`<span class="muted">nothing</span>`}</small></td>
+              <td>${ruleText(role, ranks) || html`<span class="muted">nobody (only by hand)</span>`}</td>
+              <td class="num">${role.priority}</td>
+              <td class="right"><a class="btn sm secondary" href="/access/role/${role.id}">Edit</a></td></tr>`,
+          )}
+          <tr><td><b>Owner</b></td><td><small>everything, and rank changes aren’t limited by their own rank</small></td><td>${owners}</td><td></td><td class="right"><small class="muted">DASHBOARD_ADMIN_IDS</small></td></tr>
+        </tbody></table></div>
+        <form method="post" action="/access" class="row">${csrfField(r.session)}<input type="hidden" name="action" value="new-role">
+          ${field('New role', 'roleName', html`<input id="roleName" name="name" maxlength="40" required placeholder="e.g. Recruiter, Training officer">`)}
+          <button class="secondary">Create role</button></form>
+        <p class="hint">When someone meets several roles’ rules, the one with the highest priority wins. A person set by hand below always gets what’s set for them.</p>`,
       )}
       ${card(
         'People',
-        html`${people.length ? html`<div class="table-wrap"><table><thead><tr><th>Discord</th><th>Roblox</th><th>Level</th><th>Set by</th><th></th></tr></thead><tbody>${people}</tbody></table></div>` : html`<p class="muted">Nobody set by hand. Use this for someone the rules miss, or to block someone (No access).</p>`}
-        <form method="post" action="/access" class="row">${csrfField(r.session)}<input type="hidden" name="action" value="set">
-          ${field('Discord user ID', 'discordId', html`<input id="discordId" name="discordId" pattern="\\d{15,25}" required>`)}
-          ${field('Level', 'level', select('level', LEVEL_OPTIONS, '1', { none: null }))}
-          ${field('Note (optional)', 'note', html`<input id="note" name="note" maxlength="80" placeholder="e.g. Royal Rifles OC">`)}
-          <button>Set</button>
-          <fieldset class="group-picks"><legend>Only sees these groups (leave all unticked for no limit; Viewers and Officers)</legend>${groupsList.map((g) => html`<label class="check"><input type="checkbox" name="s_${g.groupId}" value="1"> ${g.name}</label>`)}</fieldset>
-          <fieldset class="group-picks"><legend>Officers: may also change ranks in</legend>${groupsList.map((g) => html`<label class="check"><input type="checkbox" name="g_${g.groupId}" value="1"> ${g.name}</label>`)}</fieldset></form>`,
+        html`${people.length ? html`<div class="table-wrap"><table><thead><tr><th>Discord</th><th>Roblox</th><th>Role</th><th>Changes to the role</th><th>Set by</th><th></th></tr></thead><tbody>${people}</tbody></table></div>` : html`<p class="muted">Nobody set by hand yet.</p>`}
+        <form method="post" action="/access" class="row">${csrfField(r.session)}<input type="hidden" name="action" value="add-person">
+          ${field('Discord user ID', 'discordId', html`<input id="discordId" name="discordId" pattern="\\d{15,25}" required placeholder="Right-click them in Discord → Copy User ID">`)}
+          <button class="secondary">Set up this person</button></form>
+        <p class="hint">Give someone a role regardless of their rank, allow or take away single permissions, limit which groups they see, or block them.</p>`,
+      )}
+      ${card(
+        'Group limits',
+        html`<form method="post" action="/access">${csrfField(r.session)}<input type="hidden" name="action" value="scope">
+          <label class="check"><input type="checkbox" name="scopeByMembership" value="1"${settings.scopeByMembership ? new Html(' checked') : ''}> People without “See every group” only see the groups they’re a member of on Roblox (unless their own list says otherwise)</label>
+          <div class="btn-row"><button class="secondary">Save</button></div></form>`,
       )}`,
     });
   }
 
-  async function accessAction(r: Req): Promise<void> {
+  async function accessAction(r: Req): Promise<string> {
     const f = r.form;
     const by = r.session.user!.globalName ?? r.session.user!.username;
-    const settings: AccessSettings = await accessStore.get();
-    if (f.action === 'rules') {
-      const read = (v: string | undefined, max: number) => {
-        const n = Number(v);
-        return Number.isInteger(n) && n >= 1 && n <= max ? n : undefined;
-      };
+    const settings = await accessStore.get();
+    if (f.action === 'new-role') {
+      const name = (f.name ?? '').trim().slice(0, 40);
+      if (!name) throw new UserFacingError('Give the role a name.');
+      let id = slug(name);
+      while (settings.roles.some((x) => x.id === id) || id === 'owner' || id === 'none') id = `${slug(name).slice(0, 26)}-${Math.floor(Math.random() * 1000)}`;
+      settings.roles.push({ id, name, perms: ['view'], priority: 15 });
+      await accessStore.set(settings);
+      await audit(r, 'Dashboard role created', name);
+      flash(r.session, 'ok', `Created ${name}. Pick what it can do.`);
+      return `/access/role/${id}`;
+    }
+    if (f.action === 'add-person') {
+      const id = (f.discordId ?? '').trim();
+      if (!/^\d{15,25}$/.test(id)) throw new UserFacingError('That isn’t a Discord user ID.');
+      if (cfg.adminIds.includes(id)) throw new UserFacingError('That’s an owner; owners are set on the server (DASHBOARD_ADMIN_IDS).');
+      return `/access/person/${id}`;
+    }
+    if (f.action === 'scope') {
       settings.scopeByMembership = f.scopeByMembership === '1' || undefined;
-      for (const key of ['viewer', 'officer', 'admin'] as const) {
-        const rule = { armyRank: read(f[`${key}_rank`], 254), staffTier: read(f[`${key}_tier`], 5) };
-        if (rule.armyRank || rule.staffTier) settings.rules[key] = rule;
-        else delete settings.rules[key];
-      }
       await accessStore.set(settings);
-      await audit(r, 'Dashboard access rules changed', JSON.stringify(settings.rules));
-      flash(r.session, 'ok', 'Rules saved. They apply the next time each person’s access is checked (within a few minutes).');
-      return;
+      await audit(r, 'Dashboard group limits changed', settings.scopeByMembership ? 'Only their own groups' : 'Off');
+      flash(r.session, 'ok', 'Saved. It applies the next time each person’s access is checked (within a few minutes).');
+      return '/access';
     }
-    const id = (f.discordId ?? '').trim();
-    if (!/^\d{15,25}$/.test(id)) throw new UserFacingError('That isn’t a Discord user ID.');
-    if (cfg.adminIds.includes(id)) throw new UserFacingError('Owners are set on the server (DASHBOARD_ADMIN_IDS).');
-    if (f.action === 'set') {
-      const level = Number(f.level);
-      if (![0, 1, 2, 3].includes(level)) throw new UserFacingError('Pick a level.');
-      const groups = Object.keys(f).filter((k) => /^g_\d{1,15}$/.test(k) && f[k] === '1').map((k) => Number(k.slice(2)));
-      const scope = Object.keys(f).filter((k) => /^s_\d{1,15}$/.test(k) && f[k] === '1').map((k) => Number(k.slice(2)));
-      settings.people[id] = { level: level as 0 | 1 | 2 | 3, note: (f.note ?? '').trim().slice(0, 80) || undefined, by, at: now(), groups: groups.length ? groups : undefined, scope: scope.length ? scope : undefined };
+    void by;
+    throw new UserFacingError('Unknown action.');
+  }
+
+  async function accessRolePage(r: Req, id: string): Promise<string> {
+    const settings = await accessStore.get();
+    const role = settings.roles.find((x) => x.id === id);
+    if (!role) throw new NotFound();
+    const ranks = (await services.groups.listRoles(services.config.roblox.armyGroupId).catch(() => [] as GroupRole[])).filter((x) => x.rank > 0 && x.rank < 255);
+    const holders = Object.entries(settings.people).filter(([, p]) => p.role === id).length;
+    return page(r, {
+      title: `Role: ${role.name}`,
+      nav: 'access',
+      body: html`${pageHead(role.name, html`<a href="/access">Access</a> / Role${role.builtIn ? ' (built in)' : ''}`)}
+      <form method="post" action="/access/role/${id}">${csrfField(r.session)}<input type="hidden" name="action" value="save">
+      ${card(
+        'Name and who gets it',
+        html`<div class="fields">
+          ${field('Name', 'name', html`<input id="name" name="name" maxlength="40" required value="${role.name}">`)}
+          ${field('Priority', 'priority', html`<input id="priority" name="priority" type="number" min="0" max="999" value="${role.priority}">`, 'Higher wins when someone meets several roles’ rules.')}
+          ${field('Given to army rank', 'armyRank', select('armyRank', ranks.map((x) => ({ value: String(x.rank), label: `${x.rank} · ${x.name} and up` })), role.rule?.armyRank ? String(role.rule.armyRank) : undefined, { none: '— not by rank —' }))}
+          ${field('Or in-game staff tier', 'staffTier', select('staffTier', STAFF_OPTIONS, role.rule?.staffTier ? String(role.rule.staffTier) : undefined, { none: '— not by staff tier —' }))}
+        </div><p class="hint">Leave both off to give this role only by hand (on a person’s page). ${holders ? `${holders} ${holders === 1 ? 'person has' : 'people have'} it by hand.` : ''}</p>`,
+      )}
+      ${card(
+        'What this role can do',
+        html`<div class="perm-grid">${PERMS.map(
+          ([key, hint]) => html`<label class="perm"><input type="checkbox" name="p_${key}" value="1"${role.perms.includes(key) ? new Html(' checked') : ''}><span><b>${key}</b><small>${hint}</small></span></label>`,
+        )}</div>`,
+      )}
+      <div class="btn-row"><button>Save role</button><a class="btn ghost" href="/access">Back</a></div>
+      </form>
+      ${
+        role.builtIn
+          ? ''
+          : card(
+              'Delete',
+              html`<form method="post" action="/access/role/${id}" class="row">${csrfField(r.session)}
+                <label class="check"><input type="checkbox" name="confirm" value="1" required> Delete this role${holders ? ` (the ${holders} ${holders === 1 ? 'person' : 'people'} with it lose their access until given another role)` : ''}</label>
+                <button class="danger" name="action" value="delete">Delete role</button></form>`,
+            )
+      }`,
+    });
+  }
+
+  async function accessRoleAction(r: Req, id: string): Promise<string> {
+    const f = r.form;
+    const settings = await accessStore.get();
+    const role = settings.roles.find((x) => x.id === id);
+    if (!role) throw new NotFound();
+    if (f.action === 'delete') {
+      if (role.builtIn) throw new UserFacingError('Built-in roles can’t be deleted; take their permissions away instead.');
+      if (f.confirm !== '1') throw new UserFacingError('Tick the box to confirm.');
+      settings.roles = settings.roles.filter((x) => x.id !== id);
+      for (const p of Object.values(settings.people)) if (p.role === id) p.role = 'none';
       await accessStore.set(settings);
-      await audit(r, 'Dashboard access set', `<@${id}> → ${LEVEL_NAMES[level as Level]}`);
-      flash(r.session, 'ok', `Set to ${LEVEL_NAMES[level as Level]}.`);
-      return;
+      await audit(r, 'Dashboard role deleted', role.name);
+      flash(r.session, 'ok', `Deleted ${role.name}.`);
+      return '/access';
     }
-    if (f.action === 'unset') {
+    if (f.action !== 'save') throw new UserFacingError('Unknown action.');
+    const name = (f.name ?? '').trim().slice(0, 40);
+    if (!name) throw new UserFacingError('Give the role a name.');
+    const num = (v: string | undefined, max: number) => {
+      const n = Number(v);
+      return Number.isInteger(n) && n >= 1 && n <= max ? n : undefined;
+    };
+    role.name = name;
+    role.priority = Math.max(0, Math.min(999, Math.floor(Number(f.priority) || 0)));
+    const rule = { armyRank: num(f.armyRank, 254), staffTier: num(f.staffTier, 5) };
+    role.rule = rule.armyRank || rule.staffTier ? rule : undefined;
+    role.perms = PERM_KEYS.filter((k) => f[`p_${k}`] === '1');
+    if (role.perms.length && !role.perms.includes('view')) role.perms.unshift('view'); // nothing works without signing in
+    await accessStore.set(settings);
+    await audit(r, 'Dashboard role changed', `${role.name}: ${role.perms.join(', ') || 'nothing'}${role.rule ? `; ${ruleText(role, [])}` : ''}`);
+    flash(r.session, 'ok', `Saved ${role.name}. It applies to everyone with it the next time their access is checked (within a few minutes).`);
+    return `/access/role/${id}`;
+  }
+
+  async function accessPersonPage(r: Req, id: string): Promise<string> {
+    if (cfg.adminIds.includes(id)) throw new UserFacingError('That’s an owner; owners are set on the server (DASHBOARD_ADMIN_IDS).');
+    const settings = await accessStore.get();
+    const p: PersonAccess | undefined = settings.people[id];
+    const link = await services.links.get(id).catch(() => null);
+    const who = await face(id);
+    const roles = [...settings.roles].sort((a, b) => b.priority - a.priority);
+    const current = p?.role ?? '';
+    const roleNow = settings.roles.find((x) => x.id === current);
+    const views = await groupViews();
+    const now_ = await checkAccess(services, accessStore, id, cfg.adminIds).catch(() => null);
+    const tri = (key: Perm) => {
+      const v = p?.allow?.includes(key) ? 'allow' : p?.deny?.includes(key) ? 'deny' : '';
+      const base = roleNow?.perms.includes(key);
+      return html`<tr><td><b>${key}</b><br><small class="muted">${PERM_HINT[key]}</small></td>
+        <td class="nowrap">${roleNow ? (base ? badge('Yes', 'ok') : badge('No', 'muted')) : html`<span class="muted">–</span>`}</td>
+        <td><select name="o_${key}" class="role-pick">
+          <option value=""${v === '' ? new Html(' selected') : ''}>As the role says</option>
+          <option value="allow"${v === 'allow' ? new Html(' selected') : ''}>Allow</option>
+          <option value="deny"${v === 'deny' ? new Html(' selected') : ''}>Deny</option>
+        </select></td></tr>`;
+    };
+    return page(r, {
+      title: `Access: ${who.name}`,
+      nav: 'access',
+      body: html`${pageHead(who.name, html`<a href="/access">Access</a> / Person · <code>${id}</code>${link ? html` · Roblox <a href="/members/${link.robloxId}">${link.robloxName}</a>` : ' · no linked Roblox account (they need /verify to sign in)'}`)}
+      ${now_ ? html`<p class="flash">Right now: <b>${now_.roleName}</b> (${now_.why}). Can: ${now_.perms.length ? now_.perms.join(', ') : 'nothing'}.</p>` : ''}
+      <form method="post" action="/access/person/${id}">${csrfField(r.session)}<input type="hidden" name="action" value="save">
+      ${card(
+        'Role',
+        html`<div class="fields">
+          ${field('Role', 'role', html`<select id="role" name="role"><option value="">— by the rules (army rank / staff tier) —</option>${roles.map((x) => html`<option value="${x.id}"${current === x.id ? new Html(' selected') : ''}>${x.name}</option>`)}<option value="none"${current === 'none' ? new Html(' selected') : ''}>Blocked: no access</option></select>`)}
+          ${field('Note (optional)', 'note', html`<input id="note" name="note" maxlength="80" value="${p?.note ?? ''}" placeholder="e.g. Royal Rifles OC">`)}
+        </div><p class="hint">“By the rules” removes anything set here: they get whatever role their rank or staff tier gives them.</p>`,
+      )}
+      ${card(
+        'Single permissions',
+        html`<p class="hint">Change single permissions for this person only, on top of their role.</p>
+        <div class="table-wrap"><table><thead><tr><th>Permission</th><th>Their role has it</th><th>For this person</th></tr></thead><tbody>${PERM_KEYS.map(tri)}</tbody></table></div>`,
+        { flush: false },
+      )}
+      ${card(
+        'Groups',
+        html`<fieldset class="group-picks"><legend>Only sees these groups (leave all unticked for no limit)</legend>${views.map((g) => html`<label class="check"><input type="checkbox" name="s_${g.groupId}" value="1"${p?.scope?.includes(g.groupId) ? new Html(' checked') : ''}> ${g.name}</label>`)}</fieldset>
+        <fieldset class="group-picks"><legend>May change ranks in (with “rank.change”), as well as groups whose rule they meet</legend>${views.map((g) => html`<label class="check"><input type="checkbox" name="g_${g.groupId}" value="1"${p?.groups?.includes(g.groupId) ? new Html(' checked') : ''}> ${g.name}</label>`)}</fieldset>`,
+      )}
+      <div class="btn-row"><button>Save</button><a class="btn ghost" href="/access">Back</a></div>
+      </form>`,
+    });
+  }
+
+  async function accessPersonAction(r: Req, id: string): Promise<string> {
+    const f = r.form;
+    if (f.action !== 'save') throw new UserFacingError('Unknown action.');
+    if (cfg.adminIds.includes(id)) throw new UserFacingError('That’s an owner; owners are set on the server (DASHBOARD_ADMIN_IDS).');
+    const by = r.session.user!.globalName ?? r.session.user!.username;
+    const settings = await accessStore.get();
+    const role = (f.role ?? '').trim();
+    const allow = PERM_KEYS.filter((k) => f[`o_${k}`] === 'allow');
+    const deny = PERM_KEYS.filter((k) => f[`o_${k}`] === 'deny');
+    const pick = (prefix: string) =>
+      Object.keys(f)
+        .filter((k) => new RegExp(`^${prefix}_\\d{1,15}$`).test(k) && f[k] === '1')
+        .map((k) => Number(k.slice(prefix.length + 1)));
+    const scope = pick('s');
+    const groups = pick('g');
+    const note = (f.note ?? '').trim().slice(0, 80) || undefined;
+    if (!role) {
+      if (allow.length || deny.length || scope.length || groups.length) throw new UserFacingError('Pick a role to go with these changes, or clear them to use the rules.');
       delete settings.people[id];
       await accessStore.set(settings);
       await audit(r, 'Dashboard access removed', `<@${id}> (back to the rules)`);
-      flash(r.session, 'ok', 'Removed. The rules decide their level now.');
-      return;
+      flash(r.session, 'ok', 'Removed. The rules decide their role now.');
+      return '/access';
     }
-    throw new UserFacingError('Unknown action.');
+    if (role !== 'none' && !settings.roles.some((x) => x.id === role)) throw new UserFacingError('Pick a role.');
+    const entry: PersonAccess = { role, by, at: now(), note };
+    if (allow.length) entry.allow = allow;
+    if (deny.length) entry.deny = deny;
+    if (scope.length) entry.scope = scope;
+    if (groups.length) entry.groups = groups;
+    settings.people[id] = entry;
+    await accessStore.set(settings);
+    const roleName = role === 'none' ? 'Blocked' : settings.roles.find((x) => x.id === role)!.name;
+    await audit(r, 'Dashboard access set', `<@${id}> → ${roleName}${allow.length ? `; allow ${allow.join(', ')}` : ''}${deny.length ? `; deny ${deny.join(', ')}` : ''}`);
+    flash(r.session, 'ok', `Saved: ${roleName}. It applies the next time their access is checked (within a few minutes).`);
+    return `/access/person/${id}`;
   }
 
   // ---------- routing ----------
@@ -3043,7 +3292,7 @@ export function createDashboard(deps: DashboardDeps) {
     const path = r.url.pathname;
     const s = r.session;
 
-    if (path === '/login') return s.user && s.access?.level ? new Redirect('/') : loginPage(s);
+    if (path === '/login') return s.user && s.access?.perms?.includes('view') ? new Redirect('/') : loginPage(s);
     if (path === '/auth/discord' && r.method === 'GET') {
       const state = randomState();
       s.oauth = { state, next: s.oauth?.next };
@@ -3059,7 +3308,7 @@ export function createDashboard(deps: DashboardDeps) {
       }
       const user = await oauth.finish(code);
       const check = await checkAccess(services, accessStore, user.id, cfg.adminIds);
-      if (check.level === Level.None) {
+      if (!check.perms.includes('view')) {
         services.logger.warn({ user: user.id, why: check.why }, 'dashboard sign-in refused');
         return loginPage(s, check.why);
       }
@@ -3073,19 +3322,10 @@ export function createDashboard(deps: DashboardDeps) {
       return new Redirect('/login');
     }
     r.access = await accessOf(s);
-    if (r.access.level === Level.None) throw new SignedOut(r.access.why);
-    const need = levelNeeded(r.method, path, r.form.action);
-    if (r.access.level < need) throw new Forbidden(need);
-    if (path === '/access') {
-      if (r.method !== 'POST') return accessPage(r);
-      try {
-        await accessAction(r);
-      } catch (err) {
-        if (!(err instanceof UserFacingError)) throw err;
-        flash(s, 'bad', err.message);
-      }
-      return new Redirect('/access');
-    }
+    if (!r.access.perms?.includes('view')) throw new SignedOut(r.access.why);
+    const need = permsNeeded(r.method, path, r.form.action);
+    if (!need.some((p) => has(r, p))) throw new Forbidden();
+    if (path === '/access' || path.startsWith('/access/')) return accessRoute(r);
 
     if (r.method === 'POST' && path === '/theme') {
       s.theme = r.form.theme === 'light' ? 'light' : undefined;
@@ -3129,7 +3369,7 @@ export function createDashboard(deps: DashboardDeps) {
     if (path === '/servers') return serversPage(r);
     const sm = /^\/servers\/(\d{15,25})$/.exec(path);
     if (sm) {
-      if (!(await canInGuild(r, sm[1]!, Tier.Administrator))) throw new Forbidden(Level.Owner, 'This needs Administrator (4) in that Discord server.');
+      if (!(await canInGuild(r, sm[1]!, Tier.Administrator))) throw new Forbidden('This needs Administrator (4) in that Discord server.');
       return serverPage(r, guildOr404(sm[1]!));
     }
     if (path === '/links') return linksPage(r);
@@ -3196,7 +3436,7 @@ export function createDashboard(deps: DashboardDeps) {
       res.end(body);
     };
     const problem = (title: string, text: string, status: number) =>
-      send(status, layout({ title, session, counts: {}, body: html`${card(null, html`${empty(title, text, 'x')}<p class="btn-row"><a class="btn secondary" href="/">Back to the overview</a></p>`)}` }));
+      send(status, layout({ title, site: cfg.publicUrl, session, counts: {}, body: html`${card(null, html`${empty(title, text, 'x')}<p class="btn-row"><a class="btn secondary" href="/">Back to the overview</a></p>`)}` }));
     const method = (req.method ?? 'GET').toUpperCase();
     try {
       let form: Record<string, string> = {};
@@ -3226,7 +3466,7 @@ export function createDashboard(deps: DashboardDeps) {
         if (err.why) send(403, loginPage(session, err.why));
         else send(303, '', { location: '/login' });
       } else if (err instanceof Forbidden) {
-        problem('Not allowed', err.text ?? `This needs ${LEVEL_NAMES[err.need]} access on the dashboard. An owner can change who has access.`, 403);
+        problem('Not allowed', err.text ?? 'You don’t have permission for this on the dashboard. An owner can change your permissions on the Access page.', 403);
       } else if (err instanceof NotFound) {
         problem('Page not found', 'That page doesn’t exist.', 404);
       } else if (err instanceof UserFacingError || err instanceof OAuthError) {
@@ -3299,9 +3539,6 @@ class SignedOut {
   constructor(readonly why?: string) {}
 }
 class Forbidden {
-  constructor(
-    readonly need: Level,
-    readonly text?: string,
-  ) {}
+  constructor(readonly text?: string) {}
 }
 class NotFound {}
