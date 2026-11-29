@@ -169,6 +169,7 @@ ${
     ${item('/panels', 'Panels', 'panels', undefined, 'discord')}
     ${item('/servers', 'Servers', 'servers', undefined, 'discord')}
     ${item('/links', 'Linked accounts', 'links', undefined, 'discord')}
+    ${item('/reports', 'Weekly report', 'reports', undefined, 'discord')}
     ${can('view') ? html`<div class="nav-section">Records</div>` : ''}
     ${item('/game-log', 'Game log', 'gamelog')}
     ${item('/trainings', 'Trainings', 'trainings')}
@@ -378,7 +379,7 @@ input::placeholder,textarea::placeholder{color:var(--muted);opacity:.8}
 textarea{line-height:1.5;resize:vertical}
 input:focus,select:focus,textarea:focus{outline:2px solid var(--focus);outline-offset:-1px;border-color:transparent}
 :focus-visible{outline:2px solid var(--focus);outline-offset:2px}
-input[type=checkbox]{width:16px;height:16px;min-height:0;accent-color:var(--primary);margin:0}
+input[type=checkbox],input[type=radio]{width:16px;height:16px;min-height:0;accent-color:var(--primary);margin:0;padding:0;flex:none}
 .check{display:flex;gap:9px;align-items:center;font-weight:500;font-size:.88rem;color:var(--ink);margin-bottom:14px}
 .row .check{margin:0 0 9px}
 .btn,button{display:inline-flex;align-items:center;justify-content:center;gap:7px;font:inherit;font-size:.88rem;font-weight:500;background:var(--primary);color:var(--primary-ink);border:1px solid var(--primary);border-radius:var(--r-sm);padding:5px 14px;min-height:32px;cursor:pointer;text-decoration:none;white-space:nowrap}
@@ -576,6 +577,13 @@ fieldset.group-picks .check{margin:0}
 .pub-foot a{color:var(--muted)}
 @media (max-width:720px){.pub-hero{padding:40px 0 32px}.pub-hero .pub-wrap{grid-template-columns:1fr}.pub-crest{width:110px;height:110px;order:-1}.pub-hero h1{font-size:1.8rem}.pub-events li{grid-template-columns:1fr;gap:6px}.pub-wrap{padding:0 16px}}
 .next-need{margin:6px 0 0;color:var(--ink-2)}
+.review-actions{border:1px solid var(--line);border-radius:var(--r-sm);padding:12px 16px;margin:0;display:flex;flex-direction:column;gap:6px}
+.review-actions legend{font-size:.8rem;font-weight:600;color:var(--ink-2);padding:0 4px}
+.review-actions select{max-width:320px}
+.report-preview{margin:0}
+.report-preview dt{font-weight:600;font-size:.86rem;margin-top:12px}
+.report-preview dt:first-child{margin-top:0}
+.report-preview dd{margin:3px 0 0;color:var(--ink-2);font-size:.9rem}
 .perm-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:8px}
 .perm{display:flex;gap:10px;align-items:flex-start;padding:9px 11px;border:1px solid var(--line);border-radius:var(--r-sm);cursor:pointer}
 .perm:hover{border-color:var(--line-2)}

@@ -13,6 +13,8 @@ import { decideRequest } from '../commands/nominate.js';
 import type { PromotionRequest } from '../game/promotions.js';
 import { ACTIVE_DAYS, QUIET_DAYS, statusOf, type ActivityStatus } from '../game/activity.js';
 import { canReview, decideApplication } from '../game/applications.js';
+import { DEFAULT_WARNING, fillWarning, WarningStore } from '../game/inactivity.js';
+import { buildReport, DAY_LABELS, reportDue, reportEmbed, ReportStore, weekKey, type ReportSettings } from '../game/weeklyReport.js';
 import { assignable, bulkPromote, changeRank, describeBulk, discordNote, nextRole, progressOf, rosterFor, type Roster } from '../game/promotions.js';
 import type { GuildSettings, StaffTier } from '../guilds/settings.js';
 import { describeSync, NICKNAME_TOKENS, syncEverywhere } from '../linking/memberSync.js';
@@ -93,6 +95,11 @@ export interface DashboardDeps {
   accessFile?: string | null;
   /** the public page's settings (null = memory only, for tests); default DATA_DIR/public-site.json */
   publicSiteFile?: string | null;
+  /** inactivity warnings and the weekly report's settings (null = memory only, for tests) */
+  warningsFile?: string | null;
+  reportFile?: string | null;
+  /** how often to see whether the weekly report is due (ms); 0 = never (tests) */
+  reportPollMs?: number;
 }
 
 interface Req {
@@ -131,7 +138,7 @@ const startedAt = Date.now();
 /** Game log: read the game again when the page is opened and the copy is older than this. */
 const GAME_LOG_FRESH_MS = 60_000;
 /** Pages a sign-in may return to (never /favicon.ico and the like). */
-const RETURNABLE = /^\/(approvals|promotions|members(\/\d{1,19})?|groups(\/\d{1,15})?|game-log|servers(\/\d{15,25})?|panels(\/new|\/\d{15,25})?|links|access(\/(role|person)\/[a-z0-9-]{1,40})?|audit|events|trainings|military-police|me|site)?$/;
+const RETURNABLE = /^\/(approvals|promotions|members(\/\d{1,19})?|groups(\/\d{1,15})?|game-log|servers(\/\d{15,25})?|panels(\/new|\/\d{15,25})?|links|access(\/(role|person)\/[a-z0-9-]{1,40})?|audit|events|trainings|military-police|me|site|reports)?$/;
 
 function readBody(req: IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -214,6 +221,8 @@ export function createDashboard(deps: DashboardDeps) {
     fetch: deps.fetch ?? ((i, init) => fetch(i, init)),
   });
   const accessStore = new AccessStore(deps.accessFile === undefined ? join(services.config.dataDir, 'dashboard-access.json') : deps.accessFile);
+  const warnings = new WarningStore(deps.warningsFile === undefined ? join(services.config.dataDir, 'inactivity-warnings.json') : deps.warningsFile);
+  const reportStore = new ReportStore(deps.reportFile === undefined ? join(services.config.dataDir, 'weekly-report.json') : deps.reportFile);
   const publicSite = new PublicSiteStore(deps.publicSiteFile === undefined ? join(services.config.dataDir, 'public-site.json') : deps.publicSiteFile);
   /** Rank changes from the dashboard: owners aren't limited, everyone else only below their own army rank. */
   const has = (r: Req, perm: Perm) => !!r.access?.perms?.includes(perm);
@@ -1734,8 +1743,13 @@ export function createDashboard(deps: DashboardDeps) {
       const qs = (st: string, p?: number) => `/groups/${groupId}?tab=activity${st ? `&status=${st}` : ''}${p && p > 1 ? `&page=${p}` : ''}`;
       const chips = html`<nav class="chips" aria-label="Status"><a href="${qs('')}"${!statusWant ? new Html(' aria-current="page"') : ''}>Everyone <small>${act.members.length}</small></a>${(['inactive', 'quiet', 'active', 'none'] as const).map((k) => html`<a href="${qs(k)}"${statusWant === k ? new Html(' aria-current="page"') : ''}>${STATUS[k][0]} <small>${counts[k]}</small></a>`)}</nav>`;
       refresh = running && !act.checkedAt;
+      const canReviewHere = manageHere || has(r, 'groups');
+      if (canReviewHere && r.url.searchParams.has('review')) {
+        content = await inactivityReview(r, groupId, withStatus, roles, changeHere || isOwner(r) || has(r, 'groups'));
+      } else
       content = html`<div class="activity-head"><span class="muted">${running ? 'Checking everyone’s records now…' : act.checkedAt ? `Checked ${ago(now() - act.checkedAt)}. Checked again every day.` : 'Not checked yet.'} Active = played in the last ${ACTIVE_DAYS} days, quiet = in the last ${QUIET_DAYS}, inactive = longer.</span>
-        ${changeHere || has(r, 'groups') ? html`<form method="post" action="/groups/${groupId}">${csrfField(r.session)}<input type="hidden" name="action" value="activity-check"><button class="secondary sm"${running ? new Html(' disabled') : ''}>Check now</button></form>` : ''}</div>
+        <span class="btn-row">${canReviewHere && act.checkedAt ? html`<a class="btn secondary sm" href="/groups/${groupId}?tab=activity&review=1">Review inactive members</a>` : ''}
+        ${changeHere || has(r, 'groups') ? html`<form method="post" action="/groups/${groupId}">${csrfField(r.session)}<input type="hidden" name="action" value="activity-check"><button class="secondary sm"${running ? new Html(' disabled') : ''}>Check now</button></form>` : ''}</span></div>
         ${chips}
         ${card(
           null,
@@ -1954,6 +1968,7 @@ export function createDashboard(deps: DashboardDeps) {
       flash(r.session, 'ok', `${change.user?.name ?? f.userId} is now ${change.to.name} (was ${change.from.roleName}). ${discordNote(change)}`);
       return backTo;
     }
+    if (f.action === 'inactive-review') return inactiveAction(r, groupId, byName);
     if (f.action === 'activity-check') {
       if (!(await canManageGroup(r, groupId)) && !has(r, 'groups')) throw new UserFacingError('Only officers who manage this group can start a check.');
       services.activity.refreshGroup(groupId).catch((err) => services.logger.warn({ err, groupId }, 'activity check failed'));
@@ -3424,6 +3439,267 @@ export function createDashboard(deps: DashboardDeps) {
     });
   }
 
+  /** Activity tab → Review inactive members: pick who gets a warning DM, a demotion or a set rank. */
+  async function inactivityReview(
+    r: Req,
+    groupId: number,
+    members: { userId: number; roleId: number; row?: { lastJoin: number; hasProfile: boolean }; status: ActivityStatus }[],
+    roles: GroupRole[],
+    canRank: boolean,
+  ): Promise<Html> {
+    const days = Math.max(7, Math.min(365, Number(r.url.searchParams.get('days')) || QUIET_DAYS));
+    const never = r.url.searchParams.get('never') === '1';
+    const give = assignable(roles);
+    const giveIds = new Set(give.map((x) => x.id));
+    const cutoff = now() / 1000 - days * 86400;
+    const list = members
+      .filter((m) => giveIds.has(m.roleId)) // not the group owner or ranks that aren't given out (Developer)
+      .filter((m) => (m.row?.hasProfile && m.row.lastJoin ? m.row.lastJoin <= cutoff : never))
+      .sort((a, b) => (a.row?.lastJoin ?? 0) - (b.row?.lastJoin ?? 0))
+      .slice(0, 200);
+    const [who, warned] = await Promise.all([people(list.map((m) => m.userId)), warnings.all()]);
+    const roleName = (id: number) => roles.find((x) => x.id === id)?.name ?? `Role ${id}`;
+    const daysAgo = (sec: number) => Math.floor((now() / 1000 - sec) / 86400);
+    const dayOptions = [14, 21, 30, 45, 60, 90].map((n) => ({ value: String(n), label: `${n} days` }));
+    const filter = html`<form method="get" action="/groups/${groupId}" class="row"><input type="hidden" name="tab" value="activity"><input type="hidden" name="review" value="1">
+      ${field('Not played for at least', 'days', select('days', dayOptions.some((o) => o.value === String(days)) ? dayOptions : [...dayOptions, { value: String(days), label: `${days} days` }], String(days), { none: null }))}
+      <label class="check"><input type="checkbox" name="never" value="1"${never ? new Html(' checked') : ''}> Include members with no game record</label>
+      <button class="secondary">Show</button></form>`;
+    const actions = html`<fieldset class="review-actions"><legend>What to do with the ticked members</legend>
+      <label class="check"><input type="radio" name="do" value="warn" checked> Send them a warning DM (members with a linked Discord account)</label>
+      ${field('Message', 'message', html`<textarea id="message" name="message" rows="3" maxlength="1000">${DEFAULT_WARNING}</textarea>`, '{name}, {days} and {group} are filled in for each person.')}
+      ${
+        canRank
+          ? html`<label class="check"><input type="radio" name="do" value="demote"> Demote each one rank</label>
+        <label class="check"><input type="radio" name="do" value="rank"> Set them all to</label>
+        ${select('roleId', give.map((x) => ({ value: String(x.id), label: `${x.rank} · ${x.name}` })), String(give[0]?.id ?? ''), { none: null })}
+        ${field('Reason (for the audit log and their history)', 'reason', html`<input id="reason" name="reason" maxlength="200" value="Inactive for ${days}+ days">`)}`
+          : html`<p class="hint">Demoting needs permission to change ranks in this group.</p>`
+      }
+    </fieldset>`;
+    return html`<div class="activity-head"><span class="muted"><a href="/groups/${groupId}?tab=activity">Activity</a> / Review inactive members. Everyone is ticked; untick anyone on leave or with a good reason.</span></div>
+      ${card(null, filter)}
+      ${
+        list.length
+          ? html`<form method="post" action="/groups/${groupId}">${csrfField(r.session)}<input type="hidden" name="action" value="inactive-review"><input type="hidden" name="days" value="${days}">
+        ${card(
+          `${list.length} member${list.length === 1 ? '' : 's'}${list.length === 200 ? ' (the first 200)' : ''}`,
+          html`<div class="table-wrap"><table><thead><tr><th></th><th>Member</th><th>Rank</th><th>Last played</th><th>Last warned</th></tr></thead><tbody>
+            ${list.map((m) => {
+              const w = warned[String(m.userId)];
+              return html`<tr><td><input type="checkbox" name="u_${m.userId}" value="1" checked aria-label="Include"></td><td>${who(m.userId)}</td><td class="nowrap">${roleName(m.roleId)}</td>
+                <td class="nowrap">${m.row?.lastJoin ? `${daysAgo(m.row.lastJoin)} days ago` : html`<span class="muted">never</span>`}</td>
+                <td class="nowrap">${w ? html`${ago(now() - w.t)} <small class="muted">by ${w.by}</small>` : html`<span class="muted">–</span>`}</td></tr>`;
+            })}</tbody></table></div>`,
+          { flush: true },
+        )}
+        ${card(null, actions)}
+        <div class="btn-row"><button>Apply to ticked members</button><a class="btn ghost" href="/groups/${groupId}?tab=activity">Cancel</a></div></form>`
+          : card(null, empty('Nobody to review', `Everyone in this group has played in the last ${days} days.`))
+      }`;
+  }
+
+  async function inactiveAction(r: Req, groupId: number, byName: string): Promise<string> {
+    const f = r.form;
+    const days = Math.max(7, Math.min(365, Number(f.days) || QUIET_DAYS));
+    const back = `/groups/${groupId}?tab=activity&review=1&days=${days}`;
+    const manage = await canManageGroup(r, groupId);
+    if (!manage && !canRequest(r, groupId) && !has(r, 'groups')) await needManage(r, groupId);
+    const act = await services.activity.group(groupId);
+    const inGroup = new Map(act.members.map((m) => [m.userId, m]));
+    const ids = Object.keys(f)
+      .filter((k) => /^u_\d{1,19}$/.test(k) && f[k] === '1')
+      .map((k) => Number(k.slice(2)))
+      .filter((id) => inGroup.has(id))
+      .slice(0, 200);
+    if (!ids.length) throw new UserFacingError('Tick at least one member.');
+    const [g] = await groupViews(groupId);
+    const groupName = g?.name ?? `group ${groupId}`;
+    const names = await services.users.namesFor(ids).catch(() => new Map<number, { name: string }>());
+    const nameOf = (id: number) => names.get(id)?.name ?? String(id);
+    const daysOff = (id: number) => {
+      const last = inGroup.get(id)?.row?.lastJoin;
+      return last ? Math.floor((now() / 1000 - last) / 86400) : days;
+    };
+
+    if (f.do === 'warn') {
+      const template = (f.message ?? '').trim().slice(0, 1000) || DEFAULT_WARNING;
+      const client = deps.client();
+      if (!client) throw new UserFacingError('The bot isn’t connected to Discord right now. Try again in a minute.');
+      let sent = 0;
+      let unlinked = 0;
+      let failed = 0;
+      const done: number[] = [];
+      for (const id of ids) {
+        const link = await services.links.findByRoblox(id).catch(() => null);
+        if (!link) {
+          unlinked++;
+          continue;
+        }
+        const ok = await client.users
+          .send(link.discordId, { content: fillWarning(template, { name: nameOf(id), days: daysOff(id), group: groupName }), allowedMentions: { parse: [] } })
+          .then(() => true, () => false);
+        if (ok) {
+          sent++;
+          done.push(id);
+        } else failed++;
+      }
+      await warnings.record(done, { t: now(), groupId, by: byName });
+      await audit(r, 'Inactivity warnings sent', `${groupName}: ${sent} sent${unlinked ? `, ${unlinked} not linked` : ''}${failed ? `, ${failed} couldn’t be DMed` : ''}\n${done.map(nameOf).join(', ')}`);
+      flash(r.session, sent ? 'ok' : 'bad', `Warned ${sent} member${sent === 1 ? '' : 's'}.${unlinked ? ` ${unlinked} ${unlinked === 1 ? 'has' : 'have'} no linked Discord account.` : ''}${failed ? ` ${failed} couldn’t be messaged (DMs closed).` : ''}`);
+      return back;
+    }
+
+    if (f.do !== 'demote' && f.do !== 'rank') throw new UserFacingError('Pick what to do.');
+    if (!manage && !isOwner(r) && !has(r, 'groups')) throw new UserFacingError('Demoting needs permission to change ranks in this group.');
+    const roles = assignable(await services.groups.listRoles(groupId)).sort((a, b) => a.rank - b.rank);
+    const set = f.do === 'rank' ? roles.find((x) => x.id === Number(f.roleId)) : undefined;
+    if (f.do === 'rank' && !set) throw new UserFacingError('Pick the rank to set.');
+    const reason = (f.reason ?? '').trim().slice(0, 200) || `Inactive for ${days}+ days`;
+    let changed = 0;
+    let skipped = 0;
+    const problems: string[] = [];
+    for (const id of ids) {
+      const current = inGroup.get(id)!;
+      const at = roles.find((x) => x.id === current.roleId);
+      const target = set ?? (at ? [...roles].reverse().find((x) => x.rank < at.rank) : undefined);
+      if (!target || target.id === current.roleId) {
+        skipped++;
+        continue;
+      }
+      try {
+        await changeRank(services, {
+          client: deps.client(),
+          groupId,
+          userId: id,
+          roleId: target.id,
+          expectRoleId: current.roleId,
+          actor: actorOf(r),
+          reason,
+          audit: { actorId: r.session.user!.id, actorName: `${byName} (dashboard)` },
+        });
+        changed++;
+      } catch (err) {
+        if (!(err instanceof UserFacingError)) throw err;
+        problems.push(`${nameOf(id)}: ${err.message}`);
+      }
+    }
+    if (changed) services.activity.refreshGroup(groupId).catch(() => undefined);
+    flash(
+      r.session,
+      changed ? 'ok' : 'bad',
+      `${f.do === 'rank' ? `Set ${changed} to ${set!.name}` : `Demoted ${changed}`}.${skipped ? ` ${skipped} skipped (already at the lowest rank, or already ${set?.name ?? 'there'}).` : ''}${problems.length ? ` ${problems.length} not changed: ${problems.slice(0, 3).join('; ')}${problems.length > 3 ? '…' : ''}` : ''}`,
+    );
+    return back;
+  }
+
+  // ---------- weekly report ----------
+
+  async function postReport(st: ReportSettings): Promise<void> {
+    const client = deps.client();
+    if (!client) throw new UserFacingError('The bot isn’t connected to Discord right now.');
+    const channel = st.channelId ? await client.channels.fetch(st.channelId).catch(() => null) : null;
+    if (!channel || !('send' in channel) || typeof channel.send !== 'function') throw new UserFacingError('The bot can’t find that channel any more, or can’t post there.');
+    const report = await buildReport(services, now());
+    await (channel as { send(o: unknown): Promise<unknown> }).send({ embeds: [reportEmbed(report)], allowedMentions: { parse: [] } });
+  }
+
+  async function reportsPage(r: Req): Promise<string> {
+    const st = await reportStore.get();
+    const guilds = await myGuilds(r);
+    const channels = guilds.flatMap((g) => channelOptions(g).map((o) => ({ value: `${g.id}:${o.value}`, label: `${g.name} · ${o.label}` })));
+    const current = st.guildId && st.channelId ? `${st.guildId}:${st.channelId}` : undefined;
+    const preview = reportEmbed(await buildReport(services, now()));
+    const where = st.guildId && st.channelId ? deps.client()?.guilds.cache.get(st.guildId)?.channels.cache.get(st.channelId) : undefined;
+    return page(r, {
+      title: 'Weekly report',
+      nav: 'reports',
+      body: html`${pageHead('Weekly report', 'A summary of the past week, posted by the bot to a staff channel once a week.')}
+      <div class="grid-2"><div class="stack">
+      ${card(
+        'When and where',
+        html`<form method="post" action="/reports">${csrfField(r.session)}<input type="hidden" name="action" value="save">
+          <label class="check"><input type="checkbox" name="enabled" value="1"${st.enabled ? new Html(' checked') : ''}> Post it every week</label>
+          <div class="fields">
+            ${field('Channel', 'channel', select('channel', channels, current, { none: '— pick a channel —' }), channels.length ? undefined : 'You need Administrator in a server the bot is in to pick one of its channels.')}
+            ${field('Day (UTC)', 'day', select('day', DAY_LABELS.map((d, i) => ({ value: String(i), label: d })), String(st.day), { none: null }))}
+            ${field('Time (UTC)', 'hour', select('hour', Array.from({ length: 24 }, (_x, h) => ({ value: String(h), label: `${String(h).padStart(2, '0')}:00` })), String(st.hour), { none: null }))}
+          </div>
+          <div class="btn-row"><button>Save</button></div></form>
+          <p class="hint">${st.lastSent ? `Last posted the week of ${st.lastSent}.` : 'Not posted yet.'}${st.lastError ? ` Last problem: ${st.lastError}` : ''}${where && 'name' in where ? ` Posting to #${where.name}.` : ''}</p>`,
+      )}
+      ${
+        st.channelId
+          ? card(
+              'Post one now',
+              html`<form method="post" action="/reports" class="row">${csrfField(r.session)}<input type="hidden" name="action" value="send-now"><button class="secondary">Post the report now</button></form>
+              <p class="hint">Posts the last 7 days to the channel straight away. The weekly post still goes out as usual.</p>`,
+            )
+          : ''
+      }
+      </div><div class="stack">
+      ${card(
+        `Preview: ${preview.title ?? ''}`,
+        html`<dl class="report-preview">${(preview.fields ?? []).map((x) => html`<dt>${x.name}</dt><dd>${discordMarkdown(x.value.replace(/<t:(\d+):f>/g, (_m, sec: string) => `${utc(Number(sec) * 1000)} ·`))}</dd>`)}</dl>`,
+      )}
+      </div></div>`,
+    });
+  }
+
+  async function reportsAction(r: Req): Promise<string> {
+    const f = r.form;
+    const st = await reportStore.get();
+    if (f.action === 'send-now') {
+      if (!st.guildId || !st.channelId) throw new UserFacingError('Pick a channel first.');
+      await needInGuild(r, st.guildId, Tier.Administrator, 'Posting there');
+      await postReport(st);
+      await audit(r, 'Weekly report posted', `<#${st.channelId}> (by hand)`, st.guildId);
+      flash(r.session, 'ok', 'Posted.');
+      return '/reports';
+    }
+    if (f.action !== 'save') throw new UserFacingError('Unknown action.');
+    const m = /^(\d{15,25}):(\d{15,25})$/.exec(f.channel ?? '');
+    const enabled = f.enabled === '1';
+    if (enabled && !m) throw new UserFacingError('Pick a channel to post in.');
+    if (m) {
+      await needInGuild(r, m[1]!, Tier.Administrator, 'Posting there');
+      const guild = deps.client()?.guilds.cache.get(m[1]!);
+      if (!guild || !channelOptions(guild).some((o) => o.value === m[2])) throw new UserFacingError('That channel isn’t in a server the bot is in.');
+    }
+    const day = Number(f.day);
+    const hour = Number(f.hour);
+    const next: ReportSettings = {
+      ...st,
+      enabled,
+      guildId: m?.[1] ?? st.guildId,
+      channelId: m?.[2] ?? st.channelId,
+      day: Number.isInteger(day) && day >= 0 && day <= 6 ? day : st.day,
+      hour: Number.isInteger(hour) && hour >= 0 && hour <= 23 ? hour : st.hour,
+      updatedBy: r.session.user!.globalName ?? r.session.user!.username,
+    };
+    // turning it on late in the day shouldn't post straight away for a week already under way
+    if (enabled && !st.enabled && reportDue(next, now())) next.lastSent = weekKey(now());
+    await reportStore.set(next);
+    await audit(r, 'Weekly report changed', `${enabled ? 'On' : 'Off'}${next.channelId ? `, <#${next.channelId}>` : ''}, ${DAY_LABELS[next.day]} ${String(next.hour).padStart(2, '0')}:00 UTC`, next.guildId);
+    flash(r.session, 'ok', enabled ? `Saved. It posts every ${DAY_LABELS[next.day]} at ${String(next.hour).padStart(2, '0')}:00 UTC.` : 'Saved.');
+    return '/reports';
+  }
+
+  /** Post the weekly report when it's due. Runs every few minutes. */
+  async function reportTick(): Promise<void> {
+    const st = await reportStore.get();
+    if (!reportDue(st, now())) return;
+    const next: ReportSettings = { ...st, lastSent: weekKey(now()), lastError: undefined };
+    try {
+      await postReport(st);
+      services.logger.info({ channel: st.channelId }, 'weekly report posted');
+    } catch (err) {
+      next.lastError = err instanceof Error ? err.message : String(err);
+      services.logger.warn({ err }, 'weekly report failed');
+    }
+    await reportStore.set(next);
+  }
+
   // ---------- the public page ----------
 
   /** Rendered public page, kept a few minutes so visitors don't each cost Roblox calls. */
@@ -3624,6 +3900,16 @@ export function createDashboard(deps: DashboardDeps) {
     const need = permsNeeded(r.method, path, r.form.action);
     if (!need.some((p) => has(r, p))) throw new Forbidden();
     if (path === '/access' || path.startsWith('/access/')) return accessRoute(r);
+    if (path === '/reports') {
+      if (r.method !== 'POST') return reportsPage(r);
+      try {
+        return new Redirect(await reportsAction(r));
+      } catch (err) {
+        if (!(err instanceof UserFacingError)) throw err;
+        flash(s, 'bad', err.message);
+        return new Redirect('/reports');
+      }
+    }
     if (path === '/site') {
       if (r.method !== 'POST') return sitePage(r);
       try {
@@ -3825,6 +4111,7 @@ export function createDashboard(deps: DashboardDeps) {
   let firstPoll: NodeJS.Timeout | undefined;
   let firstActivity: NodeJS.Timeout | undefined;
   let activityTimer: NodeJS.Timeout | undefined;
+  let reportTimer: NodeJS.Timeout | undefined;
   const pollOnce = () => {
     services.adminLog.refresh().catch((err) => services.logger.debug({ err }, 'game log copy failed'));
     services.trainings.refresh().catch((err) => services.logger.debug({ err }, 'trainings copy failed'));
@@ -3848,6 +4135,8 @@ export function createDashboard(deps: DashboardDeps) {
             firstActivity = setTimeout(check, 2 * 60_000).unref();
             activityTimer = setInterval(check, actMs).unref();
           }
+          const repMs = deps.reportPollMs ?? (deps.gameLogPollMs === 0 ? 0 : 5 * 60_000);
+          if (repMs > 0) reportTimer = setInterval(() => void reportTick().catch((err) => services.logger.warn({ err }, 'weekly report check failed')), repMs).unref();
           resolve((server.address() as AddressInfo).port);
         });
       });
@@ -3857,6 +4146,7 @@ export function createDashboard(deps: DashboardDeps) {
       clearInterval(poll);
       clearTimeout(firstActivity);
       clearInterval(activityTimer);
+      clearInterval(reportTimer);
       return new Promise((resolve) => {
         server.close(() => resolve());
         server.closeAllConnections(); // don't leave kept-alive sockets behind

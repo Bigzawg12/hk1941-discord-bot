@@ -113,7 +113,7 @@ async function start(over: { bannedUntil?: number; patchStatus?: number; env?: R
     const id = String((init.headers as Record<string, string>).authorization ?? '').replace('Bearer ', '');
     return json({ id, username: id === ADMIN ? 'owner' : 'officer', global_name: id === ADMIN ? 'The Owner' : 'Lt Officer', avatar: null });
   };
-  const dash = createDashboard({ services, client: () => fc.client as never, fetch: discord as never, gameLogPollMs: 0, scanWaitMs: 5000, accessFile: null, publicSiteFile: null });
+  const dash = createDashboard({ services, client: () => fc.client as never, fetch: discord as never, gameLogPollMs: 0, scanWaitMs: 5000, accessFile: null, publicSiteFile: null, warningsFile: null, reportFile: null });
   open.push(dash);
   const base = `http://127.0.0.1:${await dash.listen(0, '127.0.0.1')}`;
   /** A browser signed in as one Discord user. */
@@ -1054,5 +1054,82 @@ describe('the public page', () => {
     const lt = await as('777000000000000001');
     expect((await lt.req('/site')).status).toBe(403);
     expect(await (await lt.req('/')).text()).not.toContain('href="/site"');
+  });
+});
+
+describe('reviewing inactive members', () => {
+  const MEMBER = '777000000000000002';
+
+  it('lists who hasn’t played for a while and sends them a warning DM', async () => {
+    const { req, post, services, fc } = await start();
+    await services.links.linkVerified(MEMBER, { id: 99, name: 'Pte_Target' }, 'manual');
+    await services.activity.refreshGroup(ARMY);
+    expect(await (await req(`/groups/${ARMY}?tab=activity`)).text()).toContain('Review inactive members');
+    const list = await (await req(`/groups/${ARMY}?tab=activity&review=1&days=30`)).text();
+    expect(list).toContain('Pte_Target');
+    expect(list).toContain('name="u_99" value="1" checked');
+    await post(`/groups/${ARMY}`, { action: 'inactive-review', days: '30', u_99: '1', do: 'warn', message: 'Hi {name}, {days} days off in {group}.' });
+    const dm = fc.dms.at(-1)!;
+    expect(dm.userId).toBe(MEMBER);
+    expect(String(dm.payload.content)).toMatch(/^Hi Pte_Target, \d+ days off in Canadian Army 1940s\.$/);
+    const after = await (await req(`/groups/${ARMY}?tab=activity&review=1&days=30`)).text();
+    expect(after).toContain('Warned 1 member.');
+    expect(after).toContain('by The Owner');
+  });
+
+  it('demotes the ticked members one rank, or sets a rank', async () => {
+    const { post, services, patches } = await start();
+    await services.activity.refreshGroup(ARMY);
+    await post(`/groups/${ARMY}`, { action: 'inactive-review', days: '30', u_99: '1', do: 'demote', reason: 'Inactive' });
+    expect(patches.at(-1)!.body).toEqual({ role: `groups/${ARMY}/roles/1` }); // Private → Recruit
+    expect((await services.promotionLog.list(99))[0]).toMatchObject({ from: 'Private', to: 'Recruit', reason: 'Inactive' });
+  });
+
+  it('officers who can only request ranks can warn, but not demote', async () => {
+    const { post, as, services, patches } = await start();
+    await services.links.linkVerified('777000000000000001', { id: 42, name: 'Lt_Officer' }, 'manual');
+    await setPerson(post, '777000000000000001', 'officer');
+    await services.activity.refreshGroup(ARMY);
+    const lt = await as('777000000000000001');
+    const list = await (await lt.req(`/groups/${ARMY}?tab=activity&review=1&days=30`)).text();
+    expect(list).toContain('Demoting needs permission');
+    await lt.post(`/groups/${ARMY}`, { action: 'inactive-review', days: '30', u_99: '1', do: 'demote' });
+    expect(patches).toHaveLength(0);
+    expect(await (await lt.req(`/groups/${ARMY}?tab=activity&review=1&days=30`)).text()).toContain('Demoting needs permission to change ranks');
+  });
+});
+
+describe('the weekly report', () => {
+  it('works out when it’s due: its day and hour, once a week', async () => {
+    const { reportDue, weekKey } = await import('../src/game/weeklyReport.js');
+    const sun18 = Date.parse('2026-11-29T18:05:00Z'); // a Sunday
+    const s = { enabled: true, channelId: '1', day: 0, hour: 18 };
+    expect(weekKey(sun18)).toBe('2026-11-23');
+    expect(reportDue(s, sun18)).toBe(true);
+    expect(reportDue(s, Date.parse('2026-11-29T17:59:00Z'))).toBe(false);
+    expect(reportDue(s, Date.parse('2026-11-30T18:05:00Z'))).toBe(false);
+    expect(reportDue({ ...s, lastSent: '2026-11-23' }, sun18)).toBe(false);
+    expect(reportDue({ ...s, enabled: false }, sun18)).toBe(false);
+  });
+
+  it('sums up the week, previews it on the dashboard and posts it to the picked channel', async () => {
+    const { req, post, fc } = await start();
+    await post('/members/99', { action: 'rank', roleId: '3', expectRoleId: '2' });
+    const page = await (await req('/reports')).text();
+    expect(page).toContain('Promotions (1)');
+    expect(page).toContain('Pte_Target');
+    await post('/reports', { action: 'save', enabled: '1', channel: `${IDS.guild}:800000000000000001`, day: '0', hour: '18' });
+    const saved = await req('/reports');
+    expect(saved.status).toBe(200);
+    const text = await saved.text();
+    expect(text).toContain('It posts every Sunday at 18:00 UTC.');
+    expect(text).toContain('Posting to #general.');
+    await post('/reports', { action: 'send-now' });
+    const sent = fc.sent.at(-1)!;
+    expect(sent.channelId).toBe('800000000000000001');
+    const embed = (sent.payload.embeds as { title: string; fields: { name: string; value: string }[] }[])[0]!;
+    expect(embed.title).toMatch(/^Weekly report: /);
+    expect(embed.fields[0]).toMatchObject({ name: 'Promotions (1)' });
+    expect(embed.fields[0]!.value).toContain('**Pte_Target**: Private → Corporal');
   });
 });

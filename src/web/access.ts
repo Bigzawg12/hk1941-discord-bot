@@ -241,7 +241,7 @@ export function permsNeeded(method: string, path: string, action?: string): Perm
   if (path === '/theme') return ['view'];
   if (path === '/access' || path.startsWith('/access/')) return ['access'];
   if (path === '/site') return ['site'];
-  if (/^\/(approvals|panels|servers|links)(\/|$)/.test(path)) return ['discord'];
+  if (/^\/(approvals|panels|servers|links|reports)(\/|$)/.test(path)) return ['discord'];
   if (/^\/audit(\/|$|\.csv)/.test(path)) return ['audit'];
   if (path === '/promotions' && post) {
     if (action === 'refresh') return ['view'];
@@ -256,6 +256,7 @@ export function permsNeeded(method: string, path: string, action?: string): Perm
     if (action === 'rank') return ['rank.change', 'rank.request'];
     if (action === 'app-decide' || action === 'apps-settings') return ['applications', 'rank.change', 'rank.request'];
     if (action === 'activity-check') return ['view'];
+    if (action === 'inactive-review') return ['rank.change', 'rank.request', 'groups'];
     return ['groups'];
   }
   if (path === '/events' && post) return ['events'];
