@@ -26,6 +26,7 @@ import { EventQueue } from './game/eventQueue.js';
 import { RecordArchive } from './game/recordArchive.js';
 import type { ArrestLogEntry, TrainingLogEntry } from './roblox/globalData.js';
 import { ApplicationStore } from './game/applications.js';
+import { LeaveStore } from './game/loa.js';
 import { DivisionStore } from './game/divisions.js';
 import { PromotionLog, PromotionRequests } from './game/promotions.js';
 import { EventSync } from './sync/eventSync.js';
@@ -49,6 +50,8 @@ export interface ServiceOverrides {
   auditFile?: string | null;
   /** division applications; null = memory only (tests) */
   applicationsFile?: string | null;
+  /** leave of absence; null = memory only (tests) */
+  leaveFile?: string | null;
   /** activity history; null = memory only (tests) */
   activityFile?: string | null;
   /** events waiting for a game server; null = memory only (tests) */
@@ -132,6 +135,7 @@ export function createServices(config: BotConfig, logger: Logger, overrides: Ser
     promotionLog: new PromotionLog(overrides.promotionLogFile === undefined ? join(config.dataDir, 'promotions.json') : overrides.promotionLogFile),
     promotionRequests: new PromotionRequests(overrides.promotionRequestsFile === undefined ? join(config.dataDir, 'promotion-requests.json') : overrides.promotionRequestsFile),
     applications: new ApplicationStore(overrides.applicationsFile === undefined ? join(config.dataDir, 'applications.json') : overrides.applicationsFile),
+    leave: new LeaveStore(overrides.leaveFile === undefined ? join(config.dataDir, 'loa.json') : overrides.leaveFile),
     divisions: new DivisionStore(overrides.divisionsFile === undefined ? join(config.dataDir, 'divisions.json') : overrides.divisionsFile),
     serviceSettings: new ServiceSettingsStore({
       global,

@@ -113,7 +113,7 @@ async function start(over: { bannedUntil?: number; patchStatus?: number; env?: R
     const id = String((init.headers as Record<string, string>).authorization ?? '').replace('Bearer ', '');
     return json({ id, username: id === ADMIN ? 'owner' : 'officer', global_name: id === ADMIN ? 'The Owner' : 'Lt Officer', avatar: null });
   };
-  const dash = createDashboard({ services, client: () => fc.client as never, fetch: discord as never, gameLogPollMs: 0, scanWaitMs: 5000, accessFile: null, publicSiteFile: null, warningsFile: null, reportFile: null });
+  const dash = createDashboard({ services, client: () => fc.client as never, fetch: discord as never, gameLogPollMs: 0, scanWaitMs: 5000, accessFile: null, publicSiteFile: null, warningsFile: null, reportFile: null, sessionFile: null });
   open.push(dash);
   const base = `http://127.0.0.1:${await dash.listen(0, '127.0.0.1')}`;
   /** A browser signed in as one Discord user. */
@@ -1131,5 +1131,98 @@ describe('the weekly report', () => {
     expect(embed.title).toMatch(/^Weekly report: /);
     expect(embed.fields[0]).toMatchObject({ name: 'Promotions (1)' });
     expect(embed.fields[0]!.value).toContain('**Pte_Target**: Private → Corporal');
+  });
+});
+
+describe('ranks that are never given out', () => {
+  it('leaves out Developer, also when it’s misspelt', async () => {
+    const { assignable } = await import('../src/game/promotions.js');
+    const roles = ['Developer', 'Deveoper', 'Developers', 'Dev', 'Private', 'Corporal'].map((name, i) => ({ id: i + 1, name, rank: i + 1 }));
+    expect(assignable(roles).map((r) => r.name)).toEqual(['Private', 'Corporal']);
+  });
+});
+
+describe('leave of absence', () => {
+  const MEMBER = '777000000000000002';
+
+  it('a member asks with /loa; staff approve with the button; they show as on leave and are left out of reviews', async () => {
+    const t = await start();
+    t.services.commands = await loadCommands();
+    const { services, fc, post, req } = t;
+    await services.links.linkVerified(MEMBER, { id: 99, name: 'Pte_Target' }, 'manual');
+    await post('/loa', { action: 'settings', channel: `${IDS.guild}:800000000000000001`, maxDays: '30' });
+    const ask = fakeInteraction({ commandName: 'loa', sub: 'request', strings: { until: '10', reason: 'Exams' }, userId: MEMBER, client: fc });
+    await handleInteraction(services, ask.interaction as never);
+    expect(replyText(ask.replies.at(-1))).toMatch(/Your leave request for \*\*.+\*\* \(UTC\) is in\./);
+    const posted = fc.sent.at(-1)!;
+    expect(posted.channelId).toBe('800000000000000001');
+    const [l] = await services.leave.list({ status: 'pending' });
+    expect(l).toMatchObject({ robloxId: 99, reason: 'Exams', discordId: MEMBER });
+    expect(await (await req('/loa')).text()).toContain('Exams');
+
+    // a second request while one waits is refused, and too long is refused
+    const again = fakeInteraction({ commandName: 'loa', sub: 'request', strings: { until: '5', reason: 'x' }, userId: MEMBER, client: fc });
+    await handleInteraction(services, again.interaction as never);
+    expect(replyText(again.replies.at(-1))).toMatch(/already have a leave request waiting/);
+
+    const approve = fakeButton({ customId: `loa:approve:${l!.id}`, userId: IDS.otherUser, client: fc });
+    await handleInteraction(services, approve.interaction as never);
+    expect((await services.leave.get(l!.id))?.status).toBe('approved');
+    expect(String(fc.dms.at(-1)?.payload.content)).toMatch(/Your leave of absence .* was approved/);
+
+    await services.activity.refreshGroup(ARMY);
+    expect(await (await req(`/groups/${ARMY}?tab=activity`)).text()).toContain('On leave to');
+    const review = await (await req(`/groups/${ARMY}?tab=activity&review=1&days=30`)).text();
+    expect(review).not.toContain('name="u_99"');
+    expect(review).toContain('1 on approved leave is left out');
+    expect(await (await req('/members/99')).text()).toContain('On leave until');
+    expect(await (await req('/loa?tab=current')).text()).toContain('Pte_Target');
+  });
+
+  it('checks the dates', async () => {
+    const { parseLeaveDates } = await import('../src/game/loa.js');
+    const now = Date.parse('2026-11-29T12:00:00Z');
+    expect(parseLeaveDates(undefined, '14', now, 60)).toEqual({ from: '2026-11-29', to: '2026-12-13' });
+    expect(parseLeaveDates('2026-12-01', '2w', now, 60)).toEqual({ from: '2026-12-01', to: '2026-12-13' });
+    expect(() => parseLeaveDates('2026-11-01', '14', now, 60)).toThrow(/can’t start in the past/);
+    expect(() => parseLeaveDates(undefined, '2026-11-20', now, 60)).toThrow(/before the first/);
+    expect(() => parseLeaveDates(undefined, '90', now, 60)).toThrow(/at most 60 days/);
+    expect(() => parseLeaveDates(undefined, 'next week', now, 60)).toThrow(/Write the last day as a date/);
+  });
+
+  it('members ask and cancel on their service record; staff decide on the dashboard', async () => {
+    const { as, post, req, services, fc } = await start();
+    await services.links.linkVerified(MEMBER, { id: 99, name: 'Pte_Target' }, 'manual');
+    const me = await as(MEMBER);
+    expect(await (await me.req('/me')).text()).toContain('Ask for leave');
+    const until = new Date(Date.now() + 5 * 86400_000).toISOString().slice(0, 10);
+    await me.post('/me', { action: 'loa-request', until, reason: 'Holiday' });
+    expect(await (await me.req('/me')).text()).toContain('Waiting');
+    const [l] = await services.leave.list({ status: 'pending' });
+    await post('/loa', { action: 'decide', id: l!.id, decision: 'reject', note: 'Event week' });
+    expect(await services.leave.get(l!.id)).toMatchObject({ status: 'rejected', note: 'Event week' });
+    expect(String(fc.dms.at(-1)?.payload.content)).toMatch(/wasn’t approved.*\n> Event week/);
+    // members can't decide or see the staff page
+    expect((await me.req('/loa')).status).toBe(403);
+    await me.post('/me', { action: 'loa-request', until, reason: 'Again' });
+    await me.post('/me', { action: 'loa-cancel', id: (await services.leave.list({ status: 'pending' }))[0]!.id });
+    expect((await services.leave.list({ status: 'cancelled' })).length).toBe(1);
+    expect(await (await req('/loa?tab=past')).text()).toContain('Cancelled');
+  });
+});
+
+describe('the status page', () => {
+  it('checks Discord, the Roblox key, background jobs and setup, in plain words', async () => {
+    const { req, as, post, services } = await start();
+    const page = await (await req('/status')).text();
+    expect(page).toContain('Connected to Discord');
+    expect(page).toContain('Read members: Canadian Army 1940s');
+    expect(page).toContain('Read game data (data stores)');
+    expect(page).toContain('Activity check');
+    expect(page).toContain('Saving data');
+    expect(page).toContain('Weekly report');
+    await services.links.linkVerified('777000000000000001', { id: 42, name: 'Lt_Officer' }, 'manual');
+    await setPerson(post, '777000000000000001', 'officer');
+    expect((await (await as('777000000000000001')).req('/status')).status).toBe(403);
   });
 });

@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { rm, writeFile as writeFileAsync } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -14,6 +15,7 @@ import type { PromotionRequest } from '../game/promotions.js';
 import { ACTIVE_DAYS, QUIET_DAYS, statusOf, type ActivityStatus } from '../game/activity.js';
 import { canReview, decideApplication } from '../game/applications.js';
 import { DEFAULT_WARNING, fillWarning, WarningStore } from '../game/inactivity.js';
+import { cancelLeave, decideLeave, leaveSpan, leaveState, requestLeave, STATE_LABEL, type Leave, type LeaveState } from '../game/loa.js';
 import { buildReport, DAY_LABELS, reportDue, reportEmbed, ReportStore, weekKey, type ReportSettings } from '../game/weeklyReport.js';
 import { assignable, bulkPromote, changeRank, describeBulk, discordNote, nextRole, progressOf, rosterFor, type Roster } from '../game/promotions.js';
 import type { GuildSettings, StaffTier } from '../guilds/settings.js';
@@ -41,7 +43,7 @@ import type { FetchLike } from '../roblox/http.js';
 import { profileUrl } from '../roblox/users.js';
 import type { Services } from '../types.js';
 import { TtlCache } from '../util/cache.js';
-import { UserFacingError } from '../util/errors.js';
+import { RobloxApiError, UserFacingError } from '../util/errors.js';
 import {
   ago,
   badge,
@@ -100,6 +102,8 @@ export interface DashboardDeps {
   reportFile?: string | null;
   /** how often to see whether the weekly report is due (ms); 0 = never (tests) */
   reportPollMs?: number;
+  /** signed-in sessions, so a restart doesn't sign everyone out (null = memory only); default DATA_DIR/dashboard-sessions.json */
+  sessionFile?: string | null;
 }
 
 interface Req {
@@ -138,7 +142,7 @@ const startedAt = Date.now();
 /** Game log: read the game again when the page is opened and the copy is older than this. */
 const GAME_LOG_FRESH_MS = 60_000;
 /** Pages a sign-in may return to (never /favicon.ico and the like). */
-const RETURNABLE = /^\/(approvals|promotions|members(\/\d{1,19})?|groups(\/\d{1,15})?|game-log|servers(\/\d{15,25})?|panels(\/new|\/\d{15,25})?|links|access(\/(role|person)\/[a-z0-9-]{1,40})?|audit|events|trainings|military-police|me|site|reports)?$/;
+const RETURNABLE = /^\/(approvals|promotions|members(\/\d{1,19})?|groups(\/\d{1,15})?|game-log|servers(\/\d{15,25})?|panels(\/new|\/\d{15,25})?|links|access(\/(role|person)\/[a-z0-9-]{1,40})?|audit|events|trainings|military-police|me|site|reports|loa|status)?$/;
 
 function readBody(req: IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -213,7 +217,12 @@ export function createDashboard(deps: DashboardDeps) {
   const { services } = deps;
   const cfg = services.config.web;
   const now = deps.now ?? Date.now;
-  const sessions = new SessionStore(cfg.sessionSecret ?? 'unused-when-disabled', cfg.publicUrl.startsWith('https://'), deps.now);
+  const sessions = new SessionStore(
+    cfg.sessionSecret ?? 'unused-when-disabled',
+    cfg.publicUrl.startsWith('https://'),
+    deps.now,
+    deps.sessionFile === undefined ? join(services.config.dataDir, 'dashboard-sessions.json') : deps.sessionFile,
+  );
   const oauth = new DiscordOAuth({
     clientId: services.config.discord.clientId,
     clientSecret: cfg.discordClientSecret ?? '',
@@ -367,7 +376,8 @@ export function createDashboard(deps: DashboardDeps) {
     const approvals = has(r, 'discord') ? (await myPending(r)).length : 0;
     const requests = has(r, 'rank.approve') ? (await services.promotionRequests.list({ status: 'pending' })).filter((q) => canSee(r, q.groupId)).length : 0;
     const hide = canSee(r, services.config.roblox.armyGroupId) ? [] : ['promotions'];
-    return layout({ ...opts, site: cfg.publicUrl, session: r.session, counts: { approvals, requests }, path: r.url.pathname + r.url.search, perms: r.access?.perms ?? [], roleName: r.access?.perms?.includes('view') ? r.access.roleName : 'Member', me: !!r.access?.robloxId, hide });
+    const leave = has(r, 'loa') ? (await services.leave.list({ status: 'pending' })).filter((l) => leaveState(l, now()) === 'waiting').length : 0;
+    return layout({ ...opts, site: cfg.publicUrl, session: r.session, counts: { approvals, requests, leave }, path: r.url.pathname + r.url.search, perms: r.access?.perms ?? [], roleName: r.access?.perms?.includes('view') ? r.access.roleName : 'Member', me: !!r.access?.robloxId, hide });
   }
 
   /** Discord name and avatar; fetches at most `budget.n` users that aren't cached yet. */
@@ -1412,12 +1422,13 @@ export function createDashboard(deps: DashboardDeps) {
     const ran = log.filter((e) => e.by.toLowerCase() === lower).length;
     const discord = link ? await face(link.discordId) : null;
     const date = (sec?: number) => (sec ? new Date(sec * 1000).toISOString().slice(0, 10) : '–');
+    const leaveNow = (await services.leave.onLeave(now())).get(id);
 
     // header
     const head = html`<header class="page-head member-head">
       <div class="server-top">${heads.get(id) ? html`<img class="member-img" src="${heads.get(id)}" alt="" width="72" height="72">` : html`<span class="server-ph">${initials(user.name)}</span>`}
         <div><h1>${user.name}</h1><p class="sub">${user.displayName !== user.name ? html`${user.displayName} · ` : ''}${rank?.rank ? html`<b>${rank.roleName}</b> (rank ${rank.rank})` : 'Not in the army group'}
-        ${staffTier ? html` · ${badge(`Staff ${staffTier} · ${TIER_NAMES[staffTier as StaffTier] ?? ''}`, 'info')}` : ''}${banned ? html` · ${badge(ban!.untilT === 0 ? 'Banned for good' : 'Banned', 'bad')}` : ''}${d && d.mp.jailLeft > 0 ? html` · ${badge('In jail', 'warn')}` : ''}</p>
+        ${staffTier ? html` · ${badge(`Staff ${staffTier} · ${TIER_NAMES[staffTier as StaffTier] ?? ''}`, 'info')}` : ''}${banned ? html` · ${badge(ban!.untilT === 0 ? 'Banned for good' : 'Banned', 'bad')}` : ''}${d && d.mp.jailLeft > 0 ? html` · ${badge('In jail', 'warn')}` : ''}${leaveNow ? html` · ${badge(`On leave until ${leaveSpan({ from: leaveNow.to, to: leaveNow.to })}`, 'info')}` : ''}</p>
         <p class="sub"><a href="${profileUrl(id)}" target="_blank" rel="noreferrer noopener">Roblox profile</a> · ID <code>${id}</code>${discord ? html` · Discord: <b>${discord.name}</b>` : ' · Discord: not linked'}${ran ? html` · <a href="/game-log?who=${encodeURIComponent(user.name)}">${ran} staff commands run</a>` : ''}</p></div>
       </div></header>`;
 
@@ -1728,7 +1739,8 @@ export function createDashboard(deps: DashboardDeps) {
       const running = services.activity.isRunning(groupId);
       const statusWant = r.url.searchParams.get('status') ?? '';
       const STATUS: Record<ActivityStatus, [string, Tone]> = { active: ['Active', 'ok'], quiet: ['Quiet', 'warn'], inactive: ['Inactive', 'bad'], none: ['No record', 'muted'] };
-      const withStatus = act.members.map((m) => ({ ...m, status: statusOf(m.row, now()) }));
+      const away = await services.leave.onLeave(now());
+      const withStatus = act.members.map((m) => ({ ...m, status: statusOf(m.row, now()), leave: away.get(m.userId) }));
       const counts = { active: 0, quiet: 0, inactive: 0, none: 0 } as Record<ActivityStatus, number>;
       for (const m of withStatus) counts[m.status]++;
       const order: Record<ActivityStatus, number> = { inactive: 0, quiet: 1, none: 2, active: 3 };
@@ -1759,7 +1771,7 @@ export function createDashboard(deps: DashboardDeps) {
                 (m) => html`<tr><td>${who(m.userId)}</td><td class="nowrap">${roleName(m.roleId)}</td>
                   <td class="nowrap">${m.row?.lastJoin ? html`<span title="${utc(m.row.lastJoin * 1000)}">${ago(now() - m.row.lastJoin * 1000)}</span>` : html`<span class="muted">never</span>`}</td>
                   <td>${hrs(m.week)}</td><td>${hrs(m.month)}</td><td>${m.row?.hasProfile ? m.row.trainings30 : '–'}</td>
-                  <td>${badge(STATUS[m.status][0], STATUS[m.status][1])}</td></tr>`,
+                  <td>${m.leave ? badge(`On leave to ${leaveSpan({ from: m.leave.to, to: m.leave.to })}`, 'info') : badge(STATUS[m.status][0], STATUS[m.status][1])}</td></tr>`,
               )}</tbody></table></div>
               ${pages > 1 ? html`<div class="pager"><span class="muted">${rows.length} members · page ${pageNo} of ${pages}</span><span class="btn-row">${pageNo > 1 ? html`<a class="btn sm secondary" href="${qs(statusWant, pageNo - 1)}">Previous</a>` : ''}${pageNo < pages ? html`<a class="btn sm secondary" href="${qs(statusWant, pageNo + 1)}">Next</a>` : ''}</span></div>` : ''}`
             : empty(act.checkedAt ? 'Nobody here' : 'Not checked yet', act.checkedAt ? 'Nobody matches this filter.' : running ? 'Reading everyone’s records. This page refreshes by itself.' : 'Press Check now, or wait for the daily check.'),
@@ -3409,8 +3421,9 @@ export function createDashboard(deps: DashboardDeps) {
         )
       : '';
 
+    const leaveCard = await myLeaveCard(r, id);
     if (!d) {
-      return page(r, { title: 'My service record', nav: 'me', body: html`${head}${nextCard}${divisionsCard}${appsCard}${rankHistory}` });
+      return page(r, { title: 'My service record', nav: 'me', body: html`${head}${nextCard}${leaveCard}${divisionsCard}${appsCard}${rankHistory}` });
     }
 
     const { stats, medalsCard, pointsCard, serviceCard, trainingCard, adjustCard } = await recordCards(id, d, has(r, 'view'));
@@ -3433,7 +3446,7 @@ export function createDashboard(deps: DashboardDeps) {
       nav: 'me',
       body: html`${head}${stats}
       <div class="grid-2">
-        <div class="stack">${nextCard}${divisionsCard}${trainingCard}${appsCard}${discipline}</div>
+        <div class="stack">${nextCard}${leaveCard}${divisionsCard}${trainingCard}${appsCard}${discipline}</div>
         <div class="stack">${medalsCard}${pointsCard}${serviceCard}${adjustCard}${rankHistory}</div>
       </div>`,
     });
@@ -3443,7 +3456,7 @@ export function createDashboard(deps: DashboardDeps) {
   async function inactivityReview(
     r: Req,
     groupId: number,
-    members: { userId: number; roleId: number; row?: { lastJoin: number; hasProfile: boolean }; status: ActivityStatus }[],
+    members: { userId: number; roleId: number; row?: { lastJoin: number; hasProfile: boolean }; status: ActivityStatus; leave?: Leave }[],
     roles: GroupRole[],
     canRank: boolean,
   ): Promise<Html> {
@@ -3452,7 +3465,9 @@ export function createDashboard(deps: DashboardDeps) {
     const give = assignable(roles);
     const giveIds = new Set(give.map((x) => x.id));
     const cutoff = now() / 1000 - days * 86400;
+    const onLeave = members.filter((m) => m.leave).length;
     const list = members
+      .filter((m) => !m.leave)
       .filter((m) => giveIds.has(m.roleId)) // not the group owner or ranks that aren't given out (Developer)
       .filter((m) => (m.row?.hasProfile && m.row.lastJoin ? m.row.lastJoin <= cutoff : never))
       .sort((a, b) => (a.row?.lastJoin ?? 0) - (b.row?.lastJoin ?? 0))
@@ -3477,7 +3492,7 @@ export function createDashboard(deps: DashboardDeps) {
           : html`<p class="hint">Demoting needs permission to change ranks in this group.</p>`
       }
     </fieldset>`;
-    return html`<div class="activity-head"><span class="muted"><a href="/groups/${groupId}?tab=activity">Activity</a> / Review inactive members. Everyone is ticked; untick anyone on leave or with a good reason.</span></div>
+    return html`<div class="activity-head"><span class="muted"><a href="/groups/${groupId}?tab=activity">Activity</a> / Review inactive members. Everyone is ticked; untick anyone with a good reason.${onLeave ? ` ${onLeave} on approved leave ${onLeave === 1 ? 'is' : 'are'} left out.` : ''}</span></div>
       ${card(null, filter)}
       ${
         list.length
@@ -3512,7 +3527,10 @@ export function createDashboard(deps: DashboardDeps) {
       .map((k) => Number(k.slice(2)))
       .filter((id) => inGroup.has(id))
       .slice(0, 200);
-    if (!ids.length) throw new UserFacingError('Tick at least one member.');
+    const away = await services.leave.onLeave(now());
+    const skippedLeave = ids.filter((id) => away.has(id)).length;
+    ids.splice(0, ids.length, ...ids.filter((id) => !away.has(id)));
+    if (!ids.length) throw new UserFacingError(skippedLeave ? 'Everyone ticked is on approved leave.' : 'Tick at least one member.');
     const [g] = await groupViews(groupId);
     const groupName = g?.name ?? `group ${groupId}`;
     const names = await services.users.namesFor(ids).catch(() => new Map<number, { name: string }>());
@@ -3591,6 +3609,317 @@ export function createDashboard(deps: DashboardDeps) {
       `${f.do === 'rank' ? `Set ${changed} to ${set!.name}` : `Demoted ${changed}`}.${skipped ? ` ${skipped} skipped (already at the lowest rank, or already ${set?.name ?? 'there'}).` : ''}${problems.length ? ` ${problems.length} not changed: ${problems.slice(0, 3).join('; ')}${problems.length > 3 ? '…' : ''}` : ''}`,
     );
     return back;
+  }
+
+  // ---------- leave of absence ----------
+
+  const LEAVE_TONE: Record<LeaveState, Tone> = { waiting: 'muted', upcoming: 'info', current: 'ok', ended: 'muted', rejected: 'bad', cancelled: 'muted' };
+  const leaveBadge = (l: Leave) => badge(STATE_LABEL[leaveState(l, now())], LEAVE_TONE[leaveState(l, now())]);
+
+  async function myLeaveCard(r: Req, robloxId: number): Promise<Html> {
+    const mine = (await services.leave.list({ robloxId })).slice(0, 6);
+    const open = mine.filter((l) => ['waiting', 'upcoming', 'current'].includes(leaveState(l, now())));
+    const waiting = open.some((l) => leaveState(l, now()) === 'waiting');
+    const st = await services.leave.settings();
+    const today = new Date(now()).toISOString().slice(0, 10);
+    return card(
+      'Leave of absence',
+      html`${
+        mine.length
+          ? html`<ul class="list compact">${mine.map(
+              (l) => html`<li><span class="grow"><b>${leaveSpan(l)}</b><br><small class="muted">${l.reason}${l.note ? ` · ${l.note}` : ''}</small></span><span class="nowrap">${leaveBadge(l)}</span></li>`,
+            )}</ul>`
+          : html`<p class="muted">Going to be away? Ask here or with /loa in Discord, and you won’t count as inactive while you’re gone.</p>`
+      }
+      ${
+        open.length
+          ? html`<form method="post" action="/me" class="row">${csrfField(r.session)}<input type="hidden" name="action" value="loa-cancel"><input type="hidden" name="id" value="${open[0]!.id}"><button class="secondary sm">Cancel ${leaveSpan(open[0]!)}</button></form>`
+          : ''
+      }
+      ${
+        waiting
+          ? ''
+          : html`<form method="post" action="/me">${csrfField(r.session)}<input type="hidden" name="action" value="loa-request">
+          <div class="fields">
+            ${field('First day', 'loaFrom', html`<input id="loaFrom" name="from" type="date" value="${today}" min="${today}">`)}
+            ${field('Last day', 'loaTo', html`<input id="loaTo" name="until" type="date" min="${today}" required>`)}
+          </div>
+          ${field('Reason', 'loaReason', html`<input id="loaReason" name="reason" maxlength="300" required placeholder="e.g. exams, holiday">`, `Up to ${st.maxDays} days. Staff are told and you get a DM when it’s decided.`)}
+          <div class="btn-row"><button class="secondary">Ask for leave</button></div></form>`
+      }`,
+    );
+  }
+
+  async function meAction(r: Req): Promise<string> {
+    const id = r.access?.robloxId;
+    if (!id) throw new UserFacingError('Link your Roblox account first with /verify.');
+    const f = r.form;
+    if (f.action === 'loa-request') {
+      const { leave, posted } = await requestLeave(services, deps.client(), {
+        robloxId: id,
+        robloxName: r.access?.robloxName ?? String(id),
+        discordId: r.session.user!.id,
+        from: f.from,
+        until: f.until ?? '',
+        reason: f.reason ?? '',
+        nowMs: now(),
+        newId: newToken(),
+      });
+      flash(r.session, 'ok', `Asked for leave ${leaveSpan(leave)}.${posted ? ' Staff have been told.' : ''} You’ll get a DM when it’s decided.`);
+      return '/me';
+    }
+    if (f.action === 'loa-cancel') {
+      const l = await cancelLeave(services, id, f.id, now());
+      flash(r.session, 'ok', `Cancelled your leave for ${leaveSpan(l)}.`);
+      return '/me';
+    }
+    throw new UserFacingError('Unknown action.');
+  }
+
+  async function loaPage(r: Req): Promise<string> {
+    const all = await services.leave.list();
+    const tabWant = r.url.searchParams.get('tab') ?? '';
+    const TABS: [string, string, LeaveState[]][] = [
+      ['', 'Waiting', ['waiting']],
+      ['current', 'On leave now', ['current']],
+      ['upcoming', 'Coming up', ['upcoming']],
+      ['past', 'Past', ['ended', 'rejected', 'cancelled']],
+    ];
+    const tab = TABS.find((t) => t[0] === tabWant) ?? TABS[0]!;
+    const by = (states: LeaveState[]) => all.filter((l) => states.includes(leaveState(l, now())));
+    // only the people in groups they can see
+    const visible = async (list: Leave[]) => {
+      if (!r.access?.scope) return list;
+      const keep: Leave[] = [];
+      for (const l of list) {
+        const theirs = await services.groups.userRanks(l.robloxId).catch(() => []);
+        if (theirs.some((g) => g.rank > 0 && canSee(r, g.groupId))) keep.push(l);
+      }
+      return keep;
+    };
+    const shown = (await visible(by(tab[2]))).slice(0, 100);
+    const who = await people(shown.map((l) => l.robloxId));
+    const decide = has(r, 'loa');
+    const st = await services.leave.settings();
+    const counts = await Promise.all(TABS.map(async (t) => (await visible(by(t[2]))).length));
+    const tabs = html`<nav class="tabs" aria-label="Leave">${TABS.map((t, i) => html`<a href="/loa${t[0] ? `?tab=${t[0]}` : ''}"${t === tab ? new Html(' aria-current="page"') : ''}>${t[1]} <small>${counts[i]}</small></a>`)}</nav>`;
+    const rows = shown.length
+      ? html`<ul class="list">${shown.map(
+          (l) => html`<li class="leave-row"><span class="grow">${who(l.robloxId, html`<b>${leaveSpan(l)}</b> · ${l.reason}`)}${l.decidedBy && l.status !== 'pending' ? html`<small class="muted">${l.status === 'cancelled' ? 'Cancelled' : `${l.status === 'approved' ? 'Approved' : 'Rejected'} by ${l.decidedBy}`}${l.note ? ` · ${l.note}` : ''}</small>` : ''}</span>
+            <span class="nowrap">${leaveBadge(l)} <small class="muted">asked ${ago(now() - l.createdAt)}</small></span>
+            ${
+              decide && l.status === 'pending' && leaveState(l, now()) === 'waiting'
+                ? html`<form method="post" action="/loa" class="inline-rank">${csrfField(r.session)}<input type="hidden" name="action" value="decide"><input type="hidden" name="id" value="${l.id}">
+                <input name="note" maxlength="300" placeholder="Note (optional)" aria-label="Note"><button class="sm" name="decision" value="approve">Approve</button><button class="danger sm" name="decision" value="reject">Reject</button></form>`
+                : ''
+            }</li>`,
+        )}</ul>`
+      : empty(tab === TABS[0] ? 'Nothing waiting' : 'Nobody here');
+    const settingsCard = decide
+      ? card(
+          'Requests',
+          html`<form method="post" action="/loa">${csrfField(r.session)}<input type="hidden" name="action" value="settings">
+          <div class="fields">
+            ${field('Post new requests in', 'channel', select('channel', (await myGuilds(r)).flatMap((g) => channelOptions(g).map((o) => ({ value: `${g.id}:${o.value}`, label: `${g.name} · ${o.label}` }))), st.guildId && st.channelId ? `${st.guildId}:${st.channelId}` : undefined, { none: '— only on the dashboard —' }), 'With Approve / Reject buttons for staff (Moderator and up in that server). Picking one needs Administrator there.')}
+            ${field('Longest leave (days)', 'maxDays', html`<input id="maxDays" name="maxDays" type="number" min="1" max="365" value="${st.maxDays}">`)}
+          </div><div class="btn-row"><button class="secondary">Save</button></div></form>`,
+        )
+      : '';
+    return page(r, {
+      title: 'Leave',
+      nav: 'loa',
+      body: html`${pageHead('Leave of absence', 'Members ask with /loa in Discord or on their service record. While approved leave covers today they show as On leave on the Activity tab and are left out of inactivity reviews. Dates are UTC; leave ends by itself after its last day.')}
+      ${tabs}${card(null, rows)}${settingsCard}`,
+    });
+  }
+
+  async function loaAction(r: Req): Promise<string> {
+    const f = r.form;
+    const by = r.session.user!;
+    if (f.action === 'decide') {
+      const l = await services.leave.get(f.id ?? '');
+      if (!l) throw new UserFacingError('That leave request doesn’t exist any more.');
+      const done = await decideLeave(services, deps.client(), l.id, { approve: f.decision === 'approve', byName: r.access?.robloxName ?? by.globalName ?? by.username, byDiscordId: by.id, note: f.note, dashboard: true });
+      flash(r.session, 'ok', `${done.status === 'approved' ? 'Approved' : 'Rejected'} ${done.robloxName}’s leave (${leaveSpan(done)}).`);
+      return '/loa';
+    }
+    if (f.action === 'settings') {
+      const st = await services.leave.settings();
+      const m = /^(\d{15,25}):(\d{15,25})$/.exec(f.channel ?? '');
+      if (m) {
+        await needInGuild(r, m[1]!, Tier.Administrator, 'Posting there');
+        const guild = deps.client()?.guilds.cache.get(m[1]!);
+        if (!guild || !channelOptions(guild).some((o) => o.value === m[2])) throw new UserFacingError('That channel isn’t in a server the bot is in.');
+      }
+      const max = Math.floor(Number(f.maxDays));
+      await services.leave.setSettings({ ...st, guildId: m?.[1], channelId: m?.[2], maxDays: max >= 1 && max <= 365 ? max : st.maxDays });
+      await audit(r, 'Leave settings changed', `${m ? `<#${m[2]}>` : 'dashboard only'}, up to ${max} days`, m?.[1]);
+      flash(r.session, 'ok', 'Saved.');
+      return '/loa';
+    }
+    throw new UserFacingError('Unknown action.');
+  }
+
+  // ---------- status ----------
+
+  type Health = 'ok' | 'warn' | 'bad' | 'off';
+  interface Check {
+    name: string;
+    state: Health;
+    detail: string | Html;
+  }
+  const HEALTH: Record<Health, [string, Tone]> = { ok: ['Working', 'ok'], warn: ['Needs a look', 'warn'], bad: ['Not working', 'bad'], off: ['Off', 'muted'] };
+
+  /** Run one check with a time limit; a failure is described in plain words. */
+  async function probe(name: string, run: () => Promise<Omit<Check, 'name'>>, fix?: (err: unknown) => string): Promise<Check> {
+    try {
+      const out = await Promise.race([run(), new Promise<never>((_r, reject) => setTimeout(() => reject(new Error('No answer within 10 seconds.')), 10_000).unref())]);
+      return { name, ...out };
+    } catch (err) {
+      const base = err instanceof RobloxApiError ? (err.status === 401 || err.status === 403 ? 'Roblox refused it' : err.describe()) : err instanceof Error ? err.message : String(err);
+      return { name, state: 'bad', detail: fix ? `${base}. ${fix(err)}` : base };
+    }
+  }
+
+  const sinceText = (ms: number) => (ms ? ago(now() - ms) : 'never');
+  const keyFix = (scope: string) => (err: unknown) =>
+    err instanceof RobloxApiError && (err.status === 401 || err.status === 403)
+      ? `Give the Open Cloud key (HK_OPEN_CLOUD_KEY) ${scope}, and check its IP allow-list includes this server.`
+      : 'Try again in a minute; if it keeps failing, check the bot log.';
+
+  async function statusPage(r: Req): Promise<string> {
+    const army = services.config.roblox.armyGroupId;
+    const client = deps.client();
+    const views = await groupViews();
+    const hasKey = !!services.config.roblox.apiKey;
+
+    const discord: Promise<Check>[] = [
+      probe('Connected to Discord', async () =>
+        client
+          ? { state: 'ok', detail: `In ${client.guilds.cache.size} server${client.guilds.cache.size === 1 ? '' : 's'}${typeof client.ws?.ping === 'number' && client.ws.ping >= 0 ? `, ${Math.round(client.ws.ping)} ms` : ''}.` }
+          : { state: 'bad', detail: 'The bot isn’t connected (still starting, or the token is wrong). Check the bot log.' },
+      ),
+    ];
+
+    const roblox: Promise<Check>[] = hasKey
+      ? [
+          ...views.map((g) =>
+            probe(
+              `Read members: ${g.name}`,
+              async () => {
+                await services.groups.listMembers(g.groupId, { pageSize: 1 });
+                return { state: 'ok', detail: g.info ? `${g.info.memberCount.toLocaleString('en-US')} members.` : 'Readable.' };
+              },
+              keyFix(`Groups read access to group ${g.groupId}`),
+            ),
+          ),
+          probe(
+            'Read game data (data stores)',
+            async () => {
+              const events = await services.global.events();
+              return { state: 'ok', detail: `Read the events list (${events.length} event${events.length === 1 ? '' : 's'}). Saving is checked when you change settings.` };
+            },
+            keyFix('data store read access (and create/update to save) for this experience'),
+          ),
+          probe(
+            'Game servers and bridge (messaging)',
+            async () => {
+              const list = await services.servers.list();
+              if (list.error) return { state: 'warn', detail: list.error };
+              if (list.source === 'none') return { state: 'warn', detail: 'No game server has reported in. Is the DiscordBridge script in the place and the place published?' };
+              const n = list.servers.length;
+              return { state: n ? 'ok' : 'warn', detail: n ? `${n} server${n === 1 ? '' : 's'} running (seen through the ${list.source}).` : 'No game server running right now. Actions wait in the queue until one starts.' };
+            },
+            keyFix('messaging service publish access for this experience'),
+          ),
+        ]
+      : [Promise.resolve({ name: 'Open Cloud key', state: 'bad' as Health, detail: 'HK_OPEN_CLOUD_KEY isn’t set, so nothing that talks to Roblox works.' })];
+
+    const queued = await services.eventQueue.list();
+    const actErr = services.activity.lastError;
+    const checkedArmy = (await services.activity.group(army)).checkedAt;
+    const report = await reportStore.get();
+    const leaveSt = await services.leave.settings();
+    const site = await publicSite.get();
+    const background: Promise<Check>[] = [
+      Promise.resolve<Check>({
+        name: 'Events waiting for a game server',
+        state: queued.length ? 'warn' : 'ok',
+        detail: queued.length ? `${queued.length} waiting. They go out as soon as a server starts (checked every minute).` : 'Nothing waiting.',
+      }),
+      Promise.resolve<Check>({
+        name: 'Activity check',
+        state: actErr ? 'bad' : checkedArmy ? (now() - checkedArmy > 36 * 3600_000 ? 'warn' : 'ok') : 'warn',
+        detail: actErr ? `Last check failed: ${actErr}` : checkedArmy ? `Army checked ${sinceText(checkedArmy)}. Runs daily.` : 'Not run yet. It runs a couple of minutes after start, then daily.',
+      }),
+      ...(
+        [
+          ['Game log copy', services.adminLog],
+          ['Trainings copy', services.trainings],
+          ['Military police copy', services.arrests],
+        ] as const
+      ).map(([name, a]) =>
+        Promise.resolve<Check>({
+          name,
+          state: a.lastError ? 'bad' : a.lastRefresh && now() - a.lastRefresh < 30 * 60_000 ? 'ok' : 'warn',
+          detail: a.lastError ? `Last copy failed: ${a.lastError}` : a.lastRefresh ? `Copied ${sinceText(a.lastRefresh)}. Every 3 minutes.` : 'Not copied yet since the bot started.',
+        }),
+      ),
+      Promise.resolve<Check>({
+        name: 'Weekly report',
+        state: !report.enabled ? 'off' : report.lastError ? 'bad' : 'ok',
+        detail: !report.enabled ? 'Off (Discord → Weekly report).' : report.lastError ? `Last post failed: ${report.lastError}` : `Every ${DAY_LABELS[report.day]} ${String(report.hour).padStart(2, '0')}:00 UTC${report.lastSent ? `, last the week of ${report.lastSent}` : ''}.`,
+      }),
+      Promise.resolve<Check>({
+        name: 'Leave requests',
+        state: leaveSt.channelId ? 'ok' : 'off',
+        detail: leaveSt.channelId ? `Posted in #${(leaveSt.guildId && client?.guilds.cache.get(leaveSt.guildId)?.channels.cache.get(leaveSt.channelId)?.name) || leaveSt.channelId} as well as the Leave page.` : 'Only on the dashboard’s Leave page (no channel picked).',
+      }),
+    ];
+
+    const setup: Promise<Check>[] = [
+      Promise.resolve<Check>({
+        name: 'Dashboard address',
+        state: cfg.publicUrl.startsWith('https://') ? 'ok' : 'warn',
+        detail: cfg.publicUrl.startsWith('https://') ? cfg.publicUrl : `${cfg.publicUrl}: not https, so sign-in cookies aren’t marked secure. Set PUBLIC_URL to the https address.`,
+      }),
+      Promise.resolve<Check>({
+        name: 'Public page',
+        state: site.enabled ? (site.hosts.length ? 'ok' : 'warn') : 'off',
+        detail: site.enabled ? (site.hosts.length ? `At ${site.hosts.join(', ')} and /welcome.` : 'On, but only at /welcome: no address set.') : 'Off.',
+      }),
+      probe('Saving data', async () => {
+        const f = join(services.config.dataDir, `.write-test-${process.pid}`);
+        await writeFileAsync(f, 'ok');
+        await rm(f, { force: true });
+        return { state: 'ok', detail: `${services.config.dataDir} is writable.` };
+      }, () => 'Check the data folder exists and the bot can write to it (Docker: the data volume).'),
+    ];
+
+    const sections: [string, Check[]][] = [
+      ['Discord', await Promise.all(discord)],
+      ['Roblox (Open Cloud key)', await Promise.all(roblox)],
+      ['Background jobs', await Promise.all(background)],
+      ['Setup', await Promise.all(setup)],
+    ];
+    const all = sections.flatMap(([, c]) => c);
+    const bad = all.filter((c) => c.state === 'bad').length;
+    const warn = all.filter((c) => c.state === 'warn').length;
+    return page(r, {
+      title: 'Status',
+      nav: 'status',
+      body: html`${pageHead('Status', bad ? `${bad} thing${bad === 1 ? '' : 's'} not working${warn ? `, ${warn} to look at` : ''}.` : warn ? `Everything works; ${warn} thing${warn === 1 ? '' : 's'} to look at.` : 'Everything is working.', html`<a class="btn secondary" href="/status">Check again</a>`)}
+      ${sections.map(([title, checks]) =>
+        card(
+          title,
+          html`<div class="table-wrap"><table class="status-table"><thead><tr><th>Check</th><th>Status</th><th>Details</th></tr></thead><tbody>${checks.map(
+            (c) => html`<tr><td class="nowrap"><b>${c.name}</b></td><td class="nowrap">${badge(HEALTH[c.state][0], HEALTH[c.state][1])}</td><td class="wrap">${c.detail}</td></tr>`,
+          )}</tbody></table></div>`,
+          { flush: true },
+        ),
+      )}
+      <p class="hint">Checked just now. Nothing here changes anything in Roblox or Discord.</p>`,
+    });
   }
 
   // ---------- weekly report ----------
@@ -3886,7 +4215,16 @@ export function createDashboard(deps: DashboardDeps) {
       return new Redirect('/login');
     }
     r.access = await accessOf(s);
-    if (path === '/me' && r.method === 'GET' && (r.access.perms?.includes('view') || r.access.records)) return myRecordPage(r);
+    if (path === '/me' && (r.access.perms?.includes('view') || r.access.records)) {
+      if (r.method === 'GET') return myRecordPage(r);
+      try {
+        return new Redirect(await meAction(r));
+      } catch (err) {
+        if (!(err instanceof UserFacingError)) throw err;
+        flash(s, 'bad', err.message);
+        return new Redirect('/me');
+      }
+    }
     if (!r.access.perms?.includes('view')) {
       // members without dashboard access only get their own record
       if (!r.access.records) throw new SignedOut(r.access.why);
@@ -3900,6 +4238,17 @@ export function createDashboard(deps: DashboardDeps) {
     const need = permsNeeded(r.method, path, r.form.action);
     if (!need.some((p) => has(r, p))) throw new Forbidden();
     if (path === '/access' || path.startsWith('/access/')) return accessRoute(r);
+    if (path === '/status' && r.method === 'GET') return statusPage(r);
+    if (path === '/loa') {
+      if (r.method !== 'POST') return loaPage(r);
+      try {
+        return new Redirect(await loaAction(r));
+      } catch (err) {
+        if (!(err instanceof UserFacingError)) throw err;
+        flash(s, 'bad', err.message);
+        return new Redirect('/loa');
+      }
+    }
     if (path === '/reports') {
       if (r.method !== 'POST') return reportsPage(r);
       try {
@@ -4147,6 +4496,7 @@ export function createDashboard(deps: DashboardDeps) {
       clearTimeout(firstActivity);
       clearInterval(activityTimer);
       clearInterval(reportTimer);
+      sessions.flush();
       return new Promise((resolve) => {
         server.close(() => resolve());
         server.closeAllConnections(); // don't leave kept-alive sockets behind

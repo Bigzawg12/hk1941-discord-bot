@@ -25,6 +25,7 @@ export const PERMS = [
   ['rank.bulk', 'Promote several people at once'],
   ['applications', 'Decide division applications and set them up'],
   ['events', 'Schedule and cancel events'],
+  ['loa', 'Approve and reject leave of absence, and pick where requests are posted'],
   ['points', 'Change point values and rank requirements'],
   ['groups', 'Add groups and change their settings (and change ranks in every group)'],
   ['discord', 'Posts, panels, Discord servers, rank binds and linked accounts'],
@@ -78,6 +79,8 @@ export interface AccessSettings {
   scopeByMembership?: boolean;
   /** false = only people with dashboard access can sign in; otherwise any linked member can, to see their own record */
   memberRecords?: boolean;
+  /** every permission there was when this was last saved, so ones added later can be given to the built-in roles */
+  known?: Perm[];
 }
 
 export const DEFAULT_ROLES: RoleDef[] = [
@@ -86,11 +89,30 @@ export const DEFAULT_ROLES: RoleDef[] = [
     name: 'Admin',
     builtIn: true,
     priority: 30,
-    perms: ['view', 'groups.all', 'rank.request', 'rank.change', 'rank.approve', 'rank.bulk', 'applications', 'events', 'points', 'groups', 'discord', 'audit', 'site'],
+    perms: ['view', 'groups.all', 'rank.request', 'rank.change', 'rank.approve', 'rank.bulk', 'applications', 'events', 'loa', 'points', 'groups', 'discord', 'audit', 'site'],
   },
-  { id: 'officer', name: 'Officer', builtIn: true, priority: 20, perms: ['view', 'rank.request', 'events'] },
+  { id: 'officer', name: 'Officer', builtIn: true, priority: 20, perms: ['view', 'rank.request', 'events', 'loa'] },
   { id: 'viewer', name: 'Viewer', builtIn: true, priority: 10, perms: ['view'] },
 ];
+
+/**
+ * Permissions added after roles were introduced. A settings file saved before `known` existed is
+ * taken to know every permission except these.
+ */
+const ADDED_LATER: Perm[] = ['site', 'loa'];
+
+/**
+ * A built-in role gets each permission it has by default that didn't exist when the settings were
+ * last saved. One that existed and isn't there was taken away on purpose, so it stays away.
+ */
+function addNewPerms(roles: RoleDef[], known: Set<Perm>): void {
+  for (const role of roles) {
+    const def = DEFAULT_ROLES.find((d) => d.id === role.id);
+    if (!def) continue;
+    const add = def.perms.filter((p) => !known.has(p) && !role.perms.includes(p));
+    if (add.length) role.perms = PERM_KEYS.filter((p) => role.perms.includes(p) || add.includes(p));
+  }
+}
 
 /** The settings file before roles existed (levels 0-3 and three rules). */
 interface OldSettings {
@@ -105,7 +127,9 @@ export function upgradeSettings(raw: unknown): AccessSettings {
   if (r.version === 2 && Array.isArray(r.roles)) {
     const roles = r.roles.filter((x) => x && typeof x.id === 'string').map((x) => ({ ...x, perms: (x.perms ?? []).filter(isPerm) }));
     for (const def of DEFAULT_ROLES) if (!roles.some((x) => x.id === def.id)) roles.push(structuredClone(def));
-    return { version: 2, roles, people: r.people ?? {}, scopeByMembership: r.scopeByMembership, memberRecords: r.memberRecords };
+    const known = new Set<Perm>(Array.isArray(r.known) ? r.known.filter(isPerm) : PERM_KEYS.filter((p) => !ADDED_LATER.includes(p)));
+    addNewPerms(roles, known);
+    return { version: 2, roles, people: r.people ?? {}, scopeByMembership: r.scopeByMembership, memberRecords: r.memberRecords, known: [...PERM_KEYS] };
   }
   const roles = structuredClone(DEFAULT_ROLES);
   for (const role of roles) {
@@ -118,7 +142,7 @@ export function upgradeSettings(raw: unknown): AccessSettings {
     if (!p || typeof p !== 'object') continue;
     people[id] = { role: byLevel[p.level] ?? 'none', note: p.note, by: p.by, at: p.at, groups: p.groups, scope: p.scope };
   }
-  return { version: 2, roles, people, scopeByMembership: r.scopeByMembership };
+  return { version: 2, roles, people, scopeByMembership: r.scopeByMembership, known: [...PERM_KEYS] };
 }
 
 export class AccessStore {
@@ -142,6 +166,7 @@ export class AccessStore {
   }
 
   async set(next: AccessSettings): Promise<void> {
+    next = { ...next, known: [...PERM_KEYS] };
     this.data = structuredClone(next);
     if (!this.file) return;
     const file = this.file;
@@ -241,6 +266,7 @@ export function permsNeeded(method: string, path: string, action?: string): Perm
   if (path === '/theme') return ['view'];
   if (path === '/access' || path.startsWith('/access/')) return ['access'];
   if (path === '/site') return ['site'];
+  if (path === '/status') return ['groups', 'discord'];
   if (/^\/(approvals|panels|servers|links|reports)(\/|$)/.test(path)) return ['discord'];
   if (/^\/audit(\/|$|\.csv)/.test(path)) return ['audit'];
   if (path === '/promotions' && post) {
@@ -260,5 +286,6 @@ export function permsNeeded(method: string, path: string, action?: string): Perm
     return ['groups'];
   }
   if (path === '/events' && post) return ['events'];
+  if (path === '/loa' && post) return ['loa'];
   return ['view'];
 }

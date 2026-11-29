@@ -117,6 +117,28 @@ export const SITE_DESCRIPTION = 'Promotions, members, events and records for the
 export interface NavCounts {
   approvals?: number;
   requests?: number;
+  leave?: number;
+}
+
+/**
+ * Give every cell in a table body its column's heading (data-label), so on a phone each row can be
+ * shown as a small card with labelled lines. Only tables with a <thead>; nothing else changes.
+ */
+export function labelCells(body: string): string {
+  return body.replace(/<table\b[^>]*>[\s\S]*?<\/table>/g, (table) => {
+    const head = /<thead>([\s\S]*?)<\/thead>/.exec(table);
+    if (!head) return table;
+    const labels = [...head[1]!.matchAll(/<th\b[^>]*>([\s\S]*?)<\/th>/g)].map((m) => m[1]!.replace(/<[^>]+>/g, '').replace(/"/g, '&quot;').trim());
+    return table.replace(/<tbody>[\s\S]*?<\/tbody>/, (tbody) =>
+      tbody.replace(/<tr\b[^>]*>[\s\S]*?<\/tr>/g, (tr) => {
+        let i = 0;
+        return tr.replace(/<td\b/g, () => {
+          const label = labels[i++] ?? '';
+          return label ? `<td data-label="${label}"` : '<td';
+        });
+      }),
+    );
+  });
 }
 
 export function layout(opts: { title: string; session: Session; body: Html; nav?: string; counts?: NavCounts; bare?: boolean; path?: string; refreshSec?: number; site?: string; perms?: readonly string[]; roleName?: string; me?: boolean; hide?: string[] }): string {
@@ -155,7 +177,9 @@ export function layout(opts: { title: string; session: Session; body: Html; nav?
 ${
   signedIn
     ? html`<aside class="side">
+  <input type="checkbox" id="nav-toggle" class="nav-toggle" aria-hidden="true" tabindex="-1">
   <a class="brand" href="${can('view') ? '/' : '/me'}"><img src="/static/logo.png" alt="" width="30" height="30"><span><b>Hong Kong 1941</b><small>${can('view') ? 'Staff dashboard' : 'Service records'}</small></span></a>
+  <label for="nav-toggle" class="nav-btn">Menu</label>
   <nav class="nav" aria-label="Main">
     ${item('/', 'Overview', 'home')}
     ${opts.me ? item('/me', 'My service record', 'me', undefined, '') : ''}
@@ -164,6 +188,7 @@ ${
     ${item('/members', 'Members', 'members')}
     ${item('/groups', 'Groups', 'groups')}
     ${item('/events', 'Events', 'events')}
+    ${item('/loa', 'Leave', 'loa', opts.counts?.leave)}
     ${can('discord') ? html`<div class="nav-section">Discord</div>` : ''}
     ${item('/approvals', 'Approvals', 'approvals', opts.counts?.approvals, 'discord')}
     ${item('/panels', 'Panels', 'panels', undefined, 'discord')}
@@ -175,7 +200,8 @@ ${
     ${item('/trainings', 'Trainings', 'trainings')}
     ${item('/military-police', 'Military police', 'mp')}
     ${item('/audit', 'Audit log', 'audit', undefined, 'audit')}
-    ${can('access') || can('site') ? html`<div class="nav-section">Settings</div>` : ''}
+    ${can('access') || can('site') || can('groups') || can('discord') ? html`<div class="nav-section">Settings</div>` : ''}
+    ${item('/status', 'Status', 'status', undefined, opts.perms?.includes('groups') ? 'groups' : 'discord')}
     ${item('/site', 'Public page', 'site', undefined, 'site')}
     ${item('/access', 'Access', 'access', undefined, 'access')}
   </nav>
@@ -188,7 +214,7 @@ ${
 }
 <main class="main">
 ${flash ? html`<div class="flash ${flash.kind}" role="status">${flash.text}</div>` : ''}
-${opts.body}
+${new Html(labelCells(opts.body.value))}
 </main>
 </body>
 </html>`.value;
@@ -569,14 +595,59 @@ fieldset.group-picks .check{margin:0}
 .pub-div img,.pub-div .server-ph{width:48px;height:48px;border-radius:6px;flex:none}
 .pub-div b{display:block}
 .pub-div small{color:var(--muted);display:block;margin:2px 0 8px}
-.pub-ranks{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:0 24px;margin:0;padding:0;list-style:none}
-.pub-ranks li{display:flex;justify-content:space-between;gap:10px;padding:8px 0;border-bottom:1px solid var(--line);font-size:.92rem}
+.pub-ranks{columns:4 200px;column-gap:24px;margin:0;padding:0;list-style:none}
+.pub-ranks li{break-inside:avoid;display:flex;justify-content:space-between;gap:10px;padding:8px 0;border-bottom:1px solid var(--line);font-size:.92rem}
 .pub-ranks li span{color:var(--muted);font-variant-numeric:tabular-nums}
 .pub-foot{padding:28px 0 40px;color:var(--muted);font-size:.85rem}
 .pub-foot .pub-wrap{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
 .pub-foot a{color:var(--muted)}
 @media (max-width:720px){.pub-hero{padding:40px 0 32px}.pub-hero .pub-wrap{grid-template-columns:1fr}.pub-crest{width:110px;height:110px;order:-1}.pub-hero h1{font-size:1.8rem}.pub-events li{grid-template-columns:1fr;gap:6px}.pub-wrap{padding:0 16px}}
 .next-need{margin:6px 0 0;color:var(--ink-2)}
+/* phones: menu button, stacked forms, table rows as cards. Desktop is unchanged. */
+.nav-toggle,.nav-btn{display:none}
+@media (max-width:720px){
+  .side{flex-direction:row;flex-wrap:wrap;align-items:center;padding:10px 0;gap:0}
+  .brand{flex:1;padding:0 14px}
+  .nav-btn{display:inline-flex;align-items:center;min-height:40px;margin-right:12px;padding:0 14px;border:1px solid var(--side-line);border-radius:var(--r-sm);color:var(--side-ink);font-weight:600;font-size:.9rem;cursor:pointer;user-select:none}
+  .nav-toggle:checked~.nav-btn{background:var(--panel-2)}
+  .side .nav,.side .side-foot{display:none}
+  .nav-toggle:checked~.nav{display:flex;flex-direction:column;width:100%;order:3;overflow:visible;border-top:1px solid var(--side-line);margin-top:10px;padding:6px 8px}
+  .nav-toggle:checked~.side-foot{display:flex;flex-direction:row;justify-content:space-between;width:100%;order:4;margin:0;padding:10px 18px 0;border-top:1px solid var(--side-line)}
+  .nav-toggle:checked~.nav .nav-section{display:block}
+  .nav-item{min-height:42px;display:flex;align-items:center}
+  .me-name{display:flex}
+  .main{padding:16px 14px 48px}
+  .page-head h1{font-size:1.35rem}
+  .page-head .actions,.page-head .btn-row{width:100%}
+  .card{padding:14px}
+  .card.flush>.card-head{padding:12px 14px}
+  .fields,.progress-grid{grid-template-columns:minmax(0,1fr)}
+  .stats{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .row{flex-direction:column;align-items:stretch}
+  .row>*{width:100%}
+  .inline-rank{flex-wrap:wrap}
+  input,select,textarea{font-size:16px}
+  button,.btn{min-height:40px}
+  .btn.sm,button.sm{min-height:34px}
+  .tabs a{white-space:nowrap}
+  .table-wrap{overflow:visible}
+  .table-wrap table,.table-wrap tbody,.table-wrap tr,.table-wrap td{display:block;width:100%}
+  .table-wrap thead{display:none}
+  .table-wrap tr{padding:10px 14px;border-bottom:1px solid var(--line)}
+  .table-wrap tr:last-child{border-bottom:0}
+  .table-wrap td{border:0;padding:2px 0;text-align:left;white-space:normal}
+  .table-wrap td.num,.table-wrap td.right{text-align:left}
+  .table-wrap td[data-label]:not(:first-child){display:flex;justify-content:space-between;align-items:baseline;gap:14px;padding:3px 0}
+  .table-wrap td[data-label]:not(:first-child)::before{content:attr(data-label);flex:none;font-size:.78rem;color:var(--muted)}
+  .table-wrap td[data-label]:not(:first-child)>*{text-align:right}
+  .table-wrap td:first-child{padding-bottom:4px}
+  .table-wrap td:empty{display:none}
+  .list li{flex-wrap:wrap}
+  .cal-cell{min-height:58px;padding:3px}
+  .cal-event{font-size:.66rem;padding:1px 3px}
+  .cal-event span{display:none}
+  .cal-head{font-size:.7rem}
+}
 .review-actions{border:1px solid var(--line);border-radius:var(--r-sm);padding:12px 16px;margin:0;display:flex;flex-direction:column;gap:6px}
 .review-actions legend{font-size:.8rem;font-weight:600;color:var(--ink-2);padding:0 4px}
 .review-actions select{max-width:320px}

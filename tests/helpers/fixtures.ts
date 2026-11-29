@@ -69,6 +69,7 @@ export function testServices(routes: Route[], envOver: Env = {}): { services: Se
     promotionRequestsFile: null,
     auditFile: null,
     applicationsFile: null,
+    leaveFile: null,
     activityFile: null,
     eventQueueFile: null,
     trainingsFile: null,

@@ -39,7 +39,7 @@ export interface WeeklyReport {
   trainings: { held: number; attendees: number; hosts: { name: string; n: number }[] };
   arrests: number;
   mostActive: { userId: number; name: string; minutes: number }[];
-  activity: { active: number; quiet: number; inactive: number; checked: boolean };
+  activity: { active: number; quiet: number; inactive: number; onLeave: number; checked: boolean };
   upcoming: { title: string; start: number }[];
 }
 
@@ -62,7 +62,7 @@ export function reportDue(s: ReportSettings, nowMs: number): boolean {
 export async function buildReport(services: Services, nowMs: number): Promise<WeeklyReport> {
   const since = nowMs - WEEK;
   const army = services.config.roblox.armyGroupId;
-  const [log, links, apps, trainings, arrests, act, events] = await Promise.all([
+  const [log, links, apps, trainings, arrests, act, events, away] = await Promise.all([
     services.promotionLog.list(),
     services.links.all().catch(() => []),
     services.applications.list(),
@@ -70,6 +70,7 @@ export async function buildReport(services: Services, nowMs: number): Promise<We
     services.arrests.list().catch(() => []),
     services.activity.group(army),
     services.global.events().catch(() => []),
+    services.leave.onLeave(nowMs),
   ]);
   const week = log.filter((e) => e.t >= since && e.groupId === army);
   const up = week.filter((e) => e.toRank > e.fromRank);
@@ -78,6 +79,7 @@ export async function buildReport(services: Services, nowMs: number): Promise<We
   for (const t of held) if (t.host) hosts.set(t.host, (hosts.get(t.host) ?? 0) + 1);
   const status = { active: 0, quiet: 0, inactive: 0 };
   for (const m of act.members) {
+    if (away.has(m.userId)) continue;
     const s = statusOf(m.row, nowMs);
     if (s !== 'none') status[s]++;
   }
@@ -105,7 +107,7 @@ export async function buildReport(services: Services, nowMs: number): Promise<We
     },
     arrests: arrests.filter((a) => (a.t ?? 0) * 1000 >= since).length,
     mostActive: top.map((m) => ({ userId: m.userId, name: names.get(m.userId)?.name ?? String(m.userId), minutes: m.week ?? 0 })),
-    activity: { ...status, checked: !!act.checkedAt },
+    activity: { ...status, onLeave: act.members.filter((m) => away.has(m.userId)).length, checked: !!act.checkedAt },
     upcoming: events
       .filter((e) => e.start * 1000 > nowMs && e.start * 1000 <= nowMs + WEEK)
       .sort((a, b) => a.start - b.start)
@@ -148,7 +150,7 @@ export function reportEmbed(r: WeeklyReport, title = 'Weekly report'): APIEmbed 
       },
       {
         name: 'Army activity',
-        value: r.activity.checked ? `${r.activity.active} active · ${r.activity.quiet} quiet · ${r.activity.inactive} inactive` : 'Not checked yet.',
+        value: r.activity.checked ? `${r.activity.active} active · ${r.activity.quiet} quiet · ${r.activity.inactive} inactive${r.activity.onLeave ? ` · ${r.activity.onLeave} on leave` : ''}` : 'Not checked yet.',
         inline: true,
       },
       {

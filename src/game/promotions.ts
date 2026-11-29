@@ -155,8 +155,8 @@ export function nextRole(roles: GroupRole[], rank: number): GroupRole | undefine
   return req ? roles.find((r) => r.rank === req.nextRank) : undefined;
 }
 
-/** Roles that exist in the groups but are never given out (staff-only roles). */
-export const NOT_OBTAINABLE = /^\s*developers?\s*$/i;
+/** Roles that exist in the groups but are never given out (staff-only roles): Developer, also misspelt (Deveoper, Dev). */
+export const NOT_OBTAINABLE = /^\s*dev[a-z]*\s*$/i;
 
 /** Ranks anyone may be given here: in the group, not guest (0), not owner (255), not Developer. */
 export const assignable = (roles: GroupRole[]) =>

@@ -54,7 +54,7 @@ async function start(who = { id: ADMIN }) {
   const fc = fakeClient();
   const { guild } = fakeGuild();
   fc.client.guilds.cache.set(IDS.guild, guild);
-  const dash = createDashboard({ services, client: () => fc.client as never, fetch: discordFetch(who) as never, gameLogPollMs: 0, publicSiteFile: null, warningsFile: null, reportFile: null });
+  const dash = createDashboard({ services, client: () => fc.client as never, fetch: discordFetch(who) as never, gameLogPollMs: 0, publicSiteFile: null, warningsFile: null, reportFile: null, sessionFile: null });
   open.push(dash);
   const port = await dash.listen(0, '127.0.0.1');
   const base = `http://127.0.0.1:${port}`;
@@ -336,5 +336,76 @@ describe('admin dashboard', () => {
     expect(lines[0]).toBe('time_utc,roblox_name,roblox_id,discord_id,command,text,run_from');
     expect(text).toContain(`Pte_Target,99,${IDS.staffUser},kick,;kick Pte_X spawn killing,game`);
     expect(lines.find((l) => l.includes('announce'))).toContain(',announce,;announce =cmd|hello,game');
+  });
+});
+
+describe('staying signed in across restarts', () => {
+  it('saves signed-in sessions under a key the cookie can’t be made from, and loads them back', async () => {
+    const { mkdtempSync, readFileSync, rmSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join: joinPath } = await import('node:path');
+    const { SessionStore } = await import('../src/web/session.js');
+    const dir = mkdtempSync(joinPath(tmpdir(), 'hk-sess-'));
+    try {
+      const file = joinPath(dir, 'sessions.json');
+      let clock = 1_000_000;
+      const a = new SessionStore('s'.repeat(40), true, () => clock, file);
+      const anon = a.create();
+      const signed = a.renew(anon.session, { user: { id: '123', username: 'owner' }, access: { role: 'owner', roleName: 'Owner', perms: ['view'], owner: true, why: 'x', at: clock } });
+      a.create(); // someone who never signed in isn't saved
+      a.flush();
+      const saved = readFileSync(file, 'utf8');
+      const cookie = signed.setCookie.split(';')[0]!;
+      const id = cookie.split('=')[1]!.split('.')[0]!;
+      expect(saved).not.toContain(id);
+      expect(Object.keys(JSON.parse(saved) as object)).toHaveLength(1);
+
+      clock += 60_000;
+      const b = new SessionStore('s'.repeat(40), true, () => clock, file);
+      const back = b.fromCookie(cookie);
+      expect(back.setCookie).toBeUndefined();
+      expect(back.session.user?.id).toBe('123');
+      expect(back.session.csrf).toBe(signed.session.csrf);
+      expect(back.session.access?.at).toBe(0); // checked again straight away
+
+      // signing out removes it
+      b.destroy(back.session);
+      b.flush();
+      expect(Object.keys(JSON.parse(readFileSync(file, 'utf8')) as object)).toHaveLength(0);
+
+      // a different secret can't use the file
+      a.flush();
+      const c = new SessionStore('t'.repeat(40), true, () => clock, file);
+      expect(c.fromCookie(cookie).session.user).toBeUndefined();
+      // nor can anyone after a week
+      clock += 8 * 86400_000;
+      const d = new SessionStore('s'.repeat(40), true, () => clock, file);
+      expect(d.fromCookie(cookie).session.user).toBeUndefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('permissions added later', () => {
+  it('go to the built-in roles that have them by default, unless they were taken away on purpose', async () => {
+    const { upgradeSettings, DEFAULT_ROLES } = await import('../src/web/access.js');
+    const admin = DEFAULT_ROLES.find((r) => r.id === 'admin')!.perms.filter((p) => p !== 'site');
+    const before = { version: 2, roles: [{ id: 'admin', name: 'Admin', builtIn: true, priority: 30, perms: admin }, { id: 'officer', name: 'Officer', builtIn: true, priority: 20, perms: ['view'] }], people: {} };
+    const up = upgradeSettings(before);
+    expect(up.roles.find((r) => r.id === 'admin')!.perms).toContain('site');
+    expect(up.roles.find((r) => r.id === 'officer')!.perms).toEqual(['view', 'loa']); // its own choices stay, plus the new leave permission
+    expect(up.known).toContain('site');
+    // saved after "site" existed, without it: someone took it away
+    expect(upgradeSettings({ ...before, known: up.known }).roles.find((r) => r.id === 'admin')!.perms).not.toContain('site');
+  });
+});
+
+describe('phone layout', () => {
+  it('labels each table cell with its column, for the card view', async () => {
+    const { labelCells } = await import('../src/web/html.js');
+    const out = labelCells('<p>x</p><table><thead><tr><th>Member</th><th>Rank <small>(army)</small></th><th></th></tr></thead><tbody><tr><td>A</td><td class="nowrap">Private</td><td>-</td></tr></tbody></table><table class="kv"><tbody><tr><td>no head</td></tr></tbody></table>');
+    expect(out).toContain('<td data-label="Member">A</td><td data-label="Rank (army)" class="nowrap">Private</td><td>-</td>');
+    expect(out).toContain('<table class="kv"><tbody><tr><td>no head</td>');
   });
 });

@@ -22,6 +22,7 @@ import type { EventQueue } from './game/eventQueue.js';
 import type { RecordArchive } from './game/recordArchive.js';
 import type { ArrestLogEntry, TrainingLogEntry } from './roblox/globalData.js';
 import type { ApplicationStore } from './game/applications.js';
+import type { LeaveStore } from './game/loa.js';
 import type { DivisionStore } from './game/divisions.js';
 import type { PromotionLog, PromotionRequests } from './game/promotions.js';
 import type { ServiceSettingsStore } from './game/serviceSettings.js';
@@ -65,6 +66,8 @@ export interface Services {
   divisions: DivisionStore;
   /** division applications (/apply) */
   applications: ApplicationStore;
+  /** leave of absence (/loa) */
+  leave: LeaveStore;
   /** who is active in each group */
   activity: ActivityTracker;
   /** event changes waiting for a game server */
