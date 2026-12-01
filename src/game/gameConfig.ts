@@ -60,6 +60,9 @@ export const RANKS: Record<number, RankRequirement> = {
   7: { next: 'Chief Warrant Officer', nextRank: 8, points: 1400, trainings: 30 },
 };
 
+/** The name of each rank on the ladder, used when the group has no usable role there (empty, or a Developer role). */
+export const RANK_NAMES: Record<number, string> = { 1: 'BMQ', 8: 'Chief Warrant Officer' };
+
 /** ServiceConfig.AdjustTier / AdjustCap */
 export const ADJUST_TIER = 2;
 export const ADJUST_CAP = 50;

@@ -6,7 +6,7 @@ import type { AddressInfo } from 'node:net';
 import { ChannelType, type Client, type Guild } from 'discord.js';
 import { verifyPanel } from '../commands/verify.js';
 import { commandOf, type GameLogEntry } from '../game/adminLogArchive.js';
-import { CERT_BY_ID, MAX_STRIPES, MEDAL_BY_ID, POINTS, RANKS } from '../game/gameConfig.js';
+import { CERT_BY_ID, MAX_STRIPES, MEDAL_BY_ID, POINTS, RANK_NAMES, RANKS } from '../game/gameConfig.js';
 import { DEFAULT_POINTS, DEFAULT_RANKS, POINT_FIELDS, type ServiceSettings } from '../game/serviceSettings.js';
 import { computePoints, hours, standing } from '../game/points.js';
 import type { DivisionEntry } from '../game/divisions.js';
@@ -17,7 +17,7 @@ import { canReview, decideApplication } from '../game/applications.js';
 import { DEFAULT_WARNING, fillWarning, WarningStore } from '../game/inactivity.js';
 import { cancelLeave, decideLeave, leaveSpan, leaveState, requestLeave, STATE_LABEL, type Leave, type LeaveState } from '../game/loa.js';
 import { buildReport, DAY_LABELS, reportDue, reportEmbed, ReportStore, weekKey, type ReportSettings } from '../game/weeklyReport.js';
-import { assignable, bulkPromote, changeRank, describeBulk, discordNote, nextRole, progressOf, rosterFor, type Roster } from '../game/promotions.js';
+import { NOT_OBTAINABLE, assignable, bulkPromote, changeRank, describeBulk, discordNote, nextRole, progressOf, rosterFor, type Roster } from '../game/promotions.js';
 import type { GuildSettings, StaffTier } from '../guilds/settings.js';
 import { describeSync, NICKNAME_TOKENS, syncEverywhere } from '../linking/memberSync.js';
 import type { AccountLink } from '../linking/store.js';
@@ -1119,6 +1119,11 @@ export function createDashboard(deps: DashboardDeps) {
     const group = services.config.roblox.armyGroupId;
     const roles = await services.groups.listRoles(group).catch(() => [] as GroupRole[]);
     const roleAt = (rank: number) => roles.find((x) => x.rank === rank);
+    /** The ladder name for a rank: the group's role, unless it's missing or a Developer role. */
+    const rankName = (rank: number) => {
+      const role = roleAt(rank);
+      return role && !NOT_OBTAINABLE.test(role.name) ? role.name : (RANK_NAMES[rank] ?? Object.values(RANKS).find((x) => x.nextRank === rank)?.next ?? `Rank ${rank}`);
+    };
     let content: Html;
     let scanFor: number | null = null;
     let status: Html = html``;
@@ -1148,7 +1153,7 @@ export function createDashboard(deps: DashboardDeps) {
               const req = RANKS[rank]!;
               const def = DEFAULT_RANKS[rank]!;
               const changed = req.points !== def.points || req.trainings !== def.trainings;
-              return html`<tr><td>${roleAt(rank)?.name ?? `Rank ${rank}`}</td><td><b>${roleAt(req.nextRank)?.name ?? req.next}</b></td>
+              return html`<tr><td>${rankName(rank)}</td><td><b>${rankName(req.nextRank)}</b></td>
                 <td>${num(`r_${rank}_points`, req.points, 0, 10_000_000)}</td><td>${num(`r_${rank}_trainings`, req.trainings, 0, 100_000)}</td>
                 <td class="muted nowrap">${def.points} pts · ${def.trainings} trainings${changed ? html` ${badge('changed', 'accent')}` : ''}</td></tr>`;
             })}</tbody></table></div>`,
@@ -1216,7 +1221,7 @@ export function createDashboard(deps: DashboardDeps) {
       const s = await rosterNow(rank);
       status = scanStatus(rank, s);
       refresh = s.updating && !s.roster;
-      const chips = html`<nav class="chips" aria-label="Rank">${LADDER.map((k) => html`<a href="/promotions?tab=progress&rank=${k}"${k === rank ? new Html(' aria-current="page"') : ''}>${roleAt(k)?.name ?? `Rank ${k}`}</a>`)}</nav>`;
+      const chips = html`<nav class="chips" aria-label="Rank">${LADDER.map((k) => html`<a href="/promotions?tab=progress&rank=${k}"${k === rank ? new Html(' aria-current="page"') : ''}>${rankName(k)}</a>`)}</nav>`;
       const req = RANKS[rank]!;
       const rows = (s.roster?.entries ?? []).slice().sort((a, b) => progressOf(b) - progressOf(a) || b.points - a.points);
       const pageNo = Math.max(1, Math.min(Math.ceil(rows.length / PAGE_SIZE) || 1, Number(r.url.searchParams.get('page')) || 1));
@@ -1226,7 +1231,7 @@ export function createDashboard(deps: DashboardDeps) {
       content = html`${chips}
       ${card(
         null,
-        html`<div class="card-head pad"><h2>${roleAt(rank)?.name ?? `Rank ${rank}`} → ${req.next}</h2><span class="muted">Needs ${req.points} points and ${req.trainings} trainings</span></div>
+        html`<div class="card-head pad"><h2>${rankName(rank)} → ${rankName(req.nextRank)}</h2><span class="muted">Needs ${req.points} points and ${req.trainings} trainings</span></div>
         ${
           shown.length
             ? html`<div class="table-wrap"><table><thead><tr><th>Member</th><th>Points</th><th>Trainings</th><th>Status</th><th></th></tr></thead><tbody>
