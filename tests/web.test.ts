@@ -205,6 +205,46 @@ describe('admin dashboard', () => {
     expect(Buffer.from(await logo.arrayBuffer()).subarray(1, 4).toString()).toBe('PNG');
   });
 
+  it('panels: templates fill the form, and a ticket panel gets a button per ticket type', async () => {
+    const { signIn, csrf, post, req, services, fc } = await start();
+    await signIn();
+    const verify = await (await req(`/panels/new?guild=${IDS.guild}&template=verification`)).text();
+    expect(verify).toContain('Verify for HK1941 Test');
+    expect(verify).toMatch(/name="act_verify" value="1" checked/);
+    expect(verify).toContain('class="dc-btn dc-success">Verify<');
+    await services.tickets.setSettings(IDS.guild, { ...(await services.tickets.settings(IDS.guild)), topics: [{ id: 'support', label: 'Support' }, { id: 'appeal', label: 'Appeal' }] });
+    const token = await csrf(`/panels/new?guild=${IDS.guild}&template=tickets`);
+    await post('/panels/new', { _csrf: token, guildId: IDS.guild, channelId: '800000000000000001', title: 'Support', body: 'Press a button.', buttons: '', footer: '', colour: 'blue', imageUrl: '', act_ticket: '1', action: 'save' });
+    expect(fc.sent).toHaveLength(1);
+    const rows = (fc.sent[0]!.payload.components as { toJSON(): { components: { custom_id?: string; label: string }[] } }[]).map((r) => r.toJSON());
+    expect(rows[0]!.components.map((c) => [c.custom_id, c.label])).toEqual([['ticket:open:support', 'Support'], ['ticket:open:appeal', 'Appeal']]);
+    // the editor reads the buttons back, so saving keeps them
+    const [rec] = await services.panels.list();
+    expect(await (await req(`/panels/${rec!.messageId}`)).text()).toMatch(/name="act_ticket" value="1" checked/);
+  });
+
+  it('tickets: settings save, tickets list, and a ticket can be closed from the dashboard', async () => {
+    const { signIn, csrf, post, req, services } = await start();
+    await signIn();
+    expect(await (await req('/tickets')).text()).toContain('No open tickets');
+    const token = await csrf('/tickets');
+    const saved = await post('/tickets', { _csrf: token, action: 'settings', guildId: IDS.guild, enabled: '1', categoryId: '', logChannelId: '800000000000000001', maxOpen: '2', topics: 'Support\nReport a player | Who and when', welcome: 'Hi {user}', pingStaff: '1' });
+    expect(saved.status).toBe(303);
+    const s = await services.tickets.settings(IDS.guild);
+    expect(s).toMatchObject({ enabled: true, logChannelId: '800000000000000001', maxOpen: 2, welcome: 'Hi {user}', pingStaff: true, dmTranscript: false });
+    expect(s.topics.map((t) => t.id)).toEqual(['support', 'report-a-player']);
+    const t = await services.tickets.create({ id: 'feedbeef01', guildId: IDS.guild, channelId: '800000000000000001', openerId: '555', openerName: 'Pte <Jones>', topicId: 'support', topic: 'Support', subject: 'Roles wrong', status: 'open', createdAt: Date.now(), added: [] });
+    const list = await (await req('/tickets')).text();
+    expect(list).toContain('Pte &lt;Jones&gt;');
+    expect(list).toContain('href="/tickets/feedbeef01"');
+    const closed = await post('/tickets/feedbeef01', { _csrf: token, action: 'close', reason: 'Fixed', confirm: '1' });
+    expect(closed.headers.get('location')).toBe('/tickets/feedbeef01');
+    expect(await services.tickets.get(t.id)).toMatchObject({ status: 'closed', reason: 'Fixed', closedByName: 'The Owner (dashboard)' });
+    const view = await (await req('/tickets/feedbeef01')).text();
+    expect(view).toContain('class="transcript"');
+    expect(view).toContain('What they needed: Roles wrong');
+  });
+
   it('panels: preview keeps the text, posting sends it, and it can be edited and deleted', async () => {
     const { signIn, csrf, post, req, services, fc } = await start();
     await signIn();

@@ -377,7 +377,17 @@ export interface PanelDraft {
   imageName?: string;
   /** or a picture link (used when there is no file) */
   imageUrl?: string;
+  /** buttons that do something (Verify, Open a ticket…), above the link buttons */
+  actions?: ActionButton[];
 }
+
+export interface ActionButton {
+  customId: string;
+  label: string;
+  style: 'primary' | 'success' | 'secondary' | 'danger';
+}
+
+const ACTION_STYLE = { primary: ButtonStyle.Primary, success: ButtonStyle.Success, secondary: ButtonStyle.Secondary, danger: ButtonStyle.Danger } as const;
 
 /** The named colour closest to a panel's colour (for the dashboard's colour picker). */
 export function colourNameOf(colour: number): ColourName {
@@ -394,5 +404,15 @@ export function renderPanel(d: PanelDraft, guild: { name: string; iconURL?: () =
   if (footer) embed.setFooter({ text: footer.slice(0, 2048), iconURL: guild?.iconURL?.() ?? undefined });
   if (d.imageName) embed.setImage(`attachment://${d.imageName}`);
   else if (d.imageUrl) embed.setImage(d.imageUrl);
-  return { embeds: [embed], components: d.buttons.length ? [linkRow(d.buttons)] : [] };
+  const rows: ActionRowBuilder<ButtonBuilder>[] = [];
+  const actions = (d.actions ?? []).slice(0, 20);
+  for (let i = 0; i < actions.length; i += 5) {
+    rows.push(
+      new ActionRowBuilder<ButtonBuilder>().addComponents(
+        actions.slice(i, i + 5).map((a) => new ButtonBuilder().setCustomId(a.customId).setLabel(a.label.slice(0, 80)).setStyle(ACTION_STYLE[a.style])),
+      ),
+    );
+  }
+  if (d.buttons.length) rows.push(linkRow(d.buttons));
+  return { embeds: [embed], components: rows };
 }

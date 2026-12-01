@@ -72,6 +72,18 @@ export default defineCommand({
   async button(ctx: CommandContext<ButtonInteraction>) {
     const { interaction, services, caller } = ctx;
     const [, action, id = ''] = interaction.customId.split(':');
+    if (action === 'open') {
+      // the Request leave button on a leave panel: anyone linked
+      if (!(await services.links.get(interaction.user.id))) throw new UserFacingError('Link your Roblox account first with /verify.');
+      await interaction.showModal(
+        modal('loa:new', 'Ask for a leave of absence', [
+          field('until', 'Last day (YYYY-MM-DD), or days like 14 or 2w', { required: true, max: 20, placeholder: '2w' }),
+          field('reason', 'Why (staff see it)', { long: true, required: true, max: 300 }),
+          field('from', 'First day (YYYY-MM-DD); empty for today', { max: 20 }),
+        ]),
+      );
+      return;
+    }
     if (caller.tier < Tier.Moderator) {
       await interaction.reply({ content: 'Only staff (Moderator and up) can decide leave.', ...ephemeral });
       return;
@@ -94,6 +106,23 @@ export default defineCommand({
   async modal(ctx: CommandContext<ModalSubmitInteraction>) {
     const { interaction, services, caller } = ctx;
     const [, kind, id = ''] = interaction.customId.split(':');
+    if (kind === 'new') {
+      const link = await services.links.get(interaction.user.id);
+      if (!link) throw new UserFacingError('Link your Roblox account first with /verify.');
+      await interaction.deferReply(ephemeral);
+      const { leave, posted } = await requestLeave(services, interaction.client, {
+        robloxId: link.robloxId,
+        robloxName: link.robloxName,
+        discordId: interaction.user.id,
+        from: interaction.fields.getTextInputValue('from') || undefined,
+        until: interaction.fields.getTextInputValue('until'),
+        reason: interaction.fields.getTextInputValue('reason'),
+        nowMs: Date.now(),
+        newId: newToken(),
+      });
+      await interaction.editReply({ content: `📝 Your leave request for **${leaveSpan(leave)}** (UTC) is in${posted ? '' : ' (staff will see it on the dashboard)'}. You'll get a DM when it's decided, if your DMs are open.` });
+      return;
+    }
     if (kind !== 'why') return;
     if (caller.tier < Tier.Moderator) throw new UserFacingError('Only staff (Moderator and up) can decide leave.');
     await interaction.deferReply(ephemeral);

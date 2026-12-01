@@ -23,13 +23,16 @@ import { describeSync, NICKNAME_TOKENS, syncEverywhere } from '../linking/member
 import type { AccountLink } from '../linking/store.js';
 import { Tier, TIER_NAMES } from '../permissions/tiers.js';
 import type { ImageFile } from '../posts/images.js';
-import { fetchPanelMessage, readPanel, savePanel } from '../posts/panels.js';
+import { actionButtons, fetchPanelMessage, PANEL_ACTION_KEYS, PANEL_ACTIONS, readPanel, savePanel, type PanelActionKey } from '../posts/panels.js';
+import { DEFAULT_TICKET_SETTINGS, parseTopics, ticketNo, topicsToText, type Ticket, type TicketTopic } from '../tickets/store.js';
+import { closeTicket } from '../tickets/tickets.js';
 import {
   collapseText,
   COLOUR_CHOICES,
   colourNameOf,
   draftLabel,
   expandText,
+  joinUrl,
   parseButtons,
   POST_KINDS,
   type ColourName,
@@ -104,6 +107,8 @@ export interface DashboardDeps {
   reportPollMs?: number;
   /** signed-in sessions, so a restart doesn't sign everyone out (null = memory only); default DATA_DIR/dashboard-sessions.json */
   sessionFile?: string | null;
+  /** how long a closed ticket's channel stays before it is deleted (tests: 0) */
+  ticketDeleteMs?: number;
 }
 
 interface Req {
@@ -142,7 +147,7 @@ const startedAt = Date.now();
 /** Game log: read the game again when the page is opened and the copy is older than this. */
 const GAME_LOG_FRESH_MS = 60_000;
 /** Pages a sign-in may return to (never /favicon.ico and the like). */
-const RETURNABLE = /^\/(approvals|promotions|members(\/\d{1,19})?|groups(\/\d{1,15})?|game-log|servers(\/\d{15,25})?|panels(\/new|\/\d{15,25})?|links|access(\/(role|person)\/[a-z0-9-]{1,40})?|audit|events|trainings|military-police|me|site|reports|loa|status)?$/;
+const RETURNABLE = /^\/(approvals|promotions|members(\/\d{1,19})?|groups(\/\d{1,15})?|game-log|servers(\/\d{15,25})?|panels(\/new|\/\d{15,25})?|links|access(\/(role|person)\/[a-z0-9-]{1,40})?|audit|events|trainings|military-police|me|site|reports|loa|status|tickets(\/[a-f0-9]{6,40})?)?$/;
 
 function readBody(req: IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -377,7 +382,8 @@ export function createDashboard(deps: DashboardDeps) {
     const requests = has(r, 'rank.approve') ? (await services.promotionRequests.list({ status: 'pending' })).filter((q) => canSee(r, q.groupId)).length : 0;
     const hide = canSee(r, services.config.roblox.armyGroupId) ? [] : ['promotions'];
     const leave = has(r, 'loa') ? (await services.leave.list({ status: 'pending' })).filter((l) => leaveState(l, now()) === 'waiting').length : 0;
-    return layout({ ...opts, site: cfg.publicUrl, session: r.session, counts: { approvals, requests, leave }, path: r.url.pathname + r.url.search, perms: r.access?.perms ?? [], roleName: r.access?.perms?.includes('view') ? r.access.roleName : 'Member', me: !!r.access?.robloxId, hide });
+    const tickets = has(r, 'tickets') ? await openTicketCount(r) : 0;
+    return layout({ ...opts, site: cfg.publicUrl, session: r.session, counts: { approvals, requests, leave, tickets }, path: r.url.pathname + r.url.search, perms: r.access?.perms ?? [], roleName: r.access?.perms?.includes('view') ? r.access.roleName : 'Member', me: !!r.access?.robloxId, hide });
   }
 
   /** Discord name and avatar; fetches at most `budget.n` users that aren't cached yet. */
@@ -878,8 +884,8 @@ export function createDashboard(deps: DashboardDeps) {
       )}
       ${card(
         'Verify panel',
-        html`<p class="muted">Posts a message with Verify and Update buttons that anyone can press.</p>
-        <form method="post" class="row">${hidden('verify-panel')}${field('Channel', 'panelChannel', select('channelId', ch, undefined, { none: null, id: 'panelChannel' }))}<button>Post panel</button></form>`,
+        html`<p class="muted">A message with Verify and Update buttons that anyone can press. Make it from the Verification template, so you can change the text and edit it later.</p>
+        <p class="btn-row"><a class="btn" href="/panels/new?guild=${guild.id}&amp;template=verification">Make a verify panel</a></p>`,
       )}`;
     } else if (tab === 'binds') {
       let armyRanks: { rank: number; name: string }[] = [];
@@ -2063,7 +2069,111 @@ export function createDashboard(deps: DashboardDeps) {
     colour: ColourName;
     imageUrl: string;
     keepImage: boolean;
+    /** buttons that do something (Verify, Open a ticket, Request leave) */
+    actions: PanelActionKey[];
   }
+
+  /** Ready-made panels to start from (New panel → Start from). {server} becomes the server's name. */
+  const PANEL_TEMPLATES: Record<string, { label: string; hint: string; values: (g: Guild) => Omit<PanelValues, 'guildId' | 'channelId' | 'keepImage' | 'imageUrl'> }> = {
+    verification: {
+      label: 'Verification',
+      hint: 'Verify and Update buttons',
+      values: (g) => ({
+        title: `Verify for ${g.name}`,
+        body: [
+          'Link your Roblox account to get your roles and nickname here.',
+          '',
+          '1. Press **Verify**.',
+          '2. Join Hong Kong 1941 and type **/verify** in the chat. A code appears at the top of your screen.',
+          '3. Press **Enter code** and type it in.',
+          '',
+          'Already linked? Press **Update** after a promotion to refresh your roles.',
+        ].join('\n'),
+        buttons: `Hong Kong 1941 | ${joinUrl(services.config.roblox.placeId)}`,
+        footer: '',
+        colour: 'green',
+        actions: ['verify'],
+      }),
+    },
+    tickets: {
+      label: 'Support tickets',
+      hint: 'A button for each ticket type',
+      values: () => ({
+        title: 'Support',
+        body: [
+          'Need staff? Press a button below to open a private ticket. Only you and staff can see it.',
+          '',
+          '**Before you open one**',
+          '- One ticket per problem.',
+          '- Say what happened, when, and who was involved. Screenshots help.',
+          '- No need to ping staff: they’re told about every new ticket.',
+        ].join('\n'),
+        buttons: '',
+        footer: '',
+        colour: 'blue',
+        actions: ['ticket'],
+      }),
+    },
+    leave: {
+      label: 'Leave of absence',
+      hint: 'A Request leave button',
+      values: () => ({
+        title: 'Leave of absence',
+        body: [
+          'Going to be away? Let staff know so you aren’t marked inactive.',
+          '',
+          '1. Press **Request leave**.',
+          '2. Give your last day (a date, or a number of days like **14** or **2w**) and a reason.',
+          '3. Staff approve or reject it, and you get a DM.',
+          '',
+          'You need a linked Roblox account first. You can also use **/loa**.',
+        ].join('\n'),
+        buttons: '',
+        footer: '',
+        colour: 'khaki',
+        actions: ['loa'],
+      }),
+    },
+    rules: {
+      label: 'Server rules',
+      hint: 'Text only, ready to edit',
+      values: (g) => ({
+        title: `${g.name} rules`,
+        body: [
+          '**1. Respect everyone.** No harassment, slurs or personal attacks.',
+          '**2. Keep it in character in game.** Out-of-character talk goes in the right channels.',
+          '**3. No exploiting.** Using bugs or cheats gets you removed.',
+          '**4. Follow the chain of command.** Orders come from your superiors; take issues to a ticket.',
+          '**5. No spam or advertising.**',
+          '**6. Use the right channels.**',
+          '',
+          'Breaking the rules can mean a warning, demotion, or removal from the group.',
+        ].join('\n'),
+        buttons: '',
+        footer: '',
+        colour: 'red',
+        actions: [],
+      }),
+    },
+    welcome: {
+      label: 'Welcome',
+      hint: 'Getting started, with Verify',
+      values: (g) => ({
+        title: `Welcome to ${g.name}`,
+        body: [
+          'Glad to have you here. To get started:',
+          '',
+          '1. **Verify** below to link your Roblox account and get your rank roles.',
+          '2. Join the Roblox group and the game.',
+          '3. Read the rules and turn up to a training to start earning points.',
+        ].join('\n'),
+        buttons: [`Join the group | ${robloxGroupUrl(services.config.roblox.armyGroupId)}`, `Play | ${joinUrl(services.config.roblox.placeId)}`].join('\n'),
+        footer: '',
+        colour: 'khaki',
+        actions: ['verify'],
+      }),
+    },
+  };
 
   const COLOUR_OPTIONS: Option[] = (Object.keys(COLOUR_CHOICES) as ColourName[]).map((c) => ({ value: c, label: c[0]!.toUpperCase() + c.slice(1) }));
   const panelLink = (p: { guildId: string; channelId: string; messageId: string }) => `https://discord.com/channels/${p.guildId}/${p.channelId}/${p.messageId}`;
@@ -2081,11 +2191,12 @@ export function createDashboard(deps: DashboardDeps) {
       colour: colour in COLOUR_CHOICES ? colour : 'khaki',
       imageUrl: (f.imageUrl ?? '').trim().slice(0, 500),
       keepImage: f.keepImage === '1',
+      actions: PANEL_ACTION_KEYS.filter((k) => f[`act_${k}`] === '1'),
     };
   }
 
   /** Check the form and turn it into what Discord gets. Throws UserFacingError with what to fix. */
-  function panelDraft(v: PanelValues, guild: Guild): PanelDraft {
+  function panelDraft(v: PanelValues, guild: Guild, topics: TicketTopic[]): PanelDraft {
     if (!v.title) throw new UserFacingError('Give the panel a title.');
     if (!v.body) throw new UserFacingError('The panel needs some text.');
     if (v.imageUrl) {
@@ -2104,11 +2215,12 @@ export function createDashboard(deps: DashboardDeps) {
       buttons: parseButtons(v.buttons),
       colour: COLOUR_CHOICES[v.colour],
       imageUrl: v.imageUrl || undefined,
+      actions: actionButtons(v.actions, topics),
     };
   }
 
   /** Roughly what Discord will show. */
-  function panelPreview(v: PanelValues, guild: Guild, currentImage?: string): Html {
+  function panelPreview(v: PanelValues, guild: Guild, topics: TicketTopic[], currentImage?: string): Html {
     if (!v.title && !v.body) return html`<p class="muted">Start typing and press <b>Update preview</b> to see the panel here.</p>`;
     let buttons: { label: string; url: string }[] = [];
     let buttonError = '';
@@ -2126,6 +2238,7 @@ export function createDashboard(deps: DashboardDeps) {
         ${img ? (onDiscordCdn(img) ? html`<img class="dc-img" src="${img}" alt="Panel picture">` : html`<p class="dc-note">Picture: ${img}</p>`) : ''}
         <div class="dc-foot">${iconUrl ? html`<img src="${iconUrl}" alt="" width="20" height="20">` : ''}<span>${v.footer || guild.name}</span></div>
       </div>
+      ${v.actions.length ? html`<div class="dc-buttons">${actionButtons(v.actions, topics).map((b) => html`<span class="dc-btn dc-${b.style}">${b.label}</span>`)}</div>` : ''}
       ${buttons.length ? html`<div class="dc-buttons">${buttons.map((b) => html`<a class="dc-btn" href="${safeUrl(b.url)}" target="_blank" rel="noreferrer noopener">${b.label} ${icon('external', 'ic sm')}</a>`)}</div>` : ''}
       ${buttonError ? html`<p class="flash bad">${buttonError}</p>` : ''}
     </div>`;
@@ -2135,7 +2248,7 @@ export function createDashboard(deps: DashboardDeps) {
     r: Req,
     guild: Guild,
     v: PanelValues,
-    opts: { mode: 'new' | 'edit'; messageId?: string; currentImage?: string; error?: string },
+    opts: { mode: 'new' | 'edit'; messageId?: string; currentImage?: string; error?: string; topics: TicketTopic[]; templates?: boolean },
   ): Promise<string> {
     const editing = opts.mode === 'edit';
     const chName = guild.channels.cache.get(v.channelId)?.name;
@@ -2154,6 +2267,10 @@ export function createDashboard(deps: DashboardDeps) {
         html`<textarea id="body" name="body" rows="16" maxlength="4000" required placeholder="1. Be respectful.&#10;2. No exploiting.">${v.body}</textarea>`,
         'Discord formatting works: **bold**, *italic*, # Heading, - lists, [link text](https://…). Type #channel-name for a channel and :emoji_name: for one of the server’s emoji.',
       )}
+      <div class="field"><span class="label">Buttons that do something</span>
+        ${PANEL_ACTION_KEYS.map((k) => html`<label class="check"><input type="checkbox" name="act_${k}" value="1"${v.actions.includes(k) ? new Html(' checked') : ''}> <span>${PANEL_ACTIONS[k].label}<small class="act-hint">${PANEL_ACTIONS[k].hint}</small></span></label>`)}
+        ${v.actions.includes('ticket') ? html`<p class="hint">Ticket buttons: ${opts.topics.map((t) => t.label).join(', ') || 'Open a ticket'}. Change them on the <a href="/tickets?guild=${guild.id}">Tickets</a> page.</p>` : ''}
+      </div>
       ${field('Link buttons', 'buttons', html`<textarea id="buttons" name="buttons" rows="3" maxlength="1000" placeholder="Full rulebook | https://docs.google.com/…">${v.buttons}</textarea>`, 'One per line, as Label | https://link. Up to 5.')}
       <div class="fields">
         ${field('Footer', 'footer', html`<input id="footer" name="footer" maxlength="200" value="${v.footer}" placeholder="${guild.name}">`, 'Leave empty to show the server name.')}
@@ -2180,9 +2297,16 @@ export function createDashboard(deps: DashboardDeps) {
       nav: 'panels',
       body: html`${pageHead(editing ? 'Edit panel' : 'New panel', html`<a href="/panels">Panels</a> / ${guild.name}`)}
       ${opts.error ? html`<div class="flash bad" role="alert">${opts.error}</div>` : ''}
+      ${
+        opts.templates
+          ? html`<nav class="chips" aria-label="Start from">${Object.entries(PANEL_TEMPLATES).map(
+              ([k, t]) => html`<a href="/panels/new?guild=${guild.id}&amp;template=${k}" title="${t.hint}">${t.label}</a>`,
+            )}<a href="/panels/new?guild=${guild.id}&amp;template=blank">Blank</a></nav><p class="hint">Start from a ready-made panel, then change anything before posting.</p>`
+          : ''
+      }
       <div class="grid-2 panel-grid">
         <div class="stack">${card(null, form)}${danger}</div>
-        ${card('Preview', panelPreview(v, guild, opts.currentImage), { action: html`<span class="muted">Roughly how Discord shows it</span>` })}
+        ${card('Preview', panelPreview(v, guild, opts.topics, opts.currentImage), { action: html`<span class="muted">Roughly how Discord shows it</span>` })}
       </div>`,
     });
   }
@@ -2241,8 +2365,16 @@ export function createDashboard(deps: DashboardDeps) {
         )}`,
       });
     }
-    const values: PanelValues = v ?? { guildId: guild.id, channelId: '', title: '', body: '', buttons: '', footer: '', colour: 'khaki', imageUrl: '', keepImage: false };
-    return panelEditor(r, guild, values, { mode: 'new', error });
+    const tpl = PANEL_TEMPLATES[r.url.searchParams.get('template') ?? ''];
+    const values: PanelValues = v ?? {
+      guildId: guild.id,
+      channelId: '',
+      imageUrl: '',
+      keepImage: false,
+      ...(tpl ? tpl.values(guild) : { title: '', body: '', buttons: '', footer: '', colour: 'khaki', actions: [] }),
+    };
+    const topics = (await services.tickets.settings(guild.id)).topics;
+    return panelEditor(r, guild, values, { mode: 'new', error, topics, templates: !v });
   }
 
   async function editPanelPage(r: Req, messageId: string, v?: PanelValues, error?: string): Promise<string> {
@@ -2274,8 +2406,10 @@ export function createDashboard(deps: DashboardDeps) {
       colour: colourNameOf(current.colour),
       imageUrl: current.imageUrl ?? '',
       keepImage: !!current.image,
+      actions: current.actions,
     };
-    return panelEditor(r, guild, values, { mode: 'edit', messageId, currentImage: current.image ? String(current.image.attachment) : undefined, error });
+    const topics = (await services.tickets.settings(guild.id)).topics;
+    return panelEditor(r, guild, values, { mode: 'edit', messageId, currentImage: current.image ? String(current.image.attachment) : undefined, error, topics });
   }
 
   /** Panel forms: a preview or a mistake shows the form again with the text kept; saving redirects. */
@@ -2322,7 +2456,7 @@ export function createDashboard(deps: DashboardDeps) {
       if (f.action === 'preview') return newPanelPage(r, v);
       try {
         if (!channelOptions(guild).some((o) => o.value === v.channelId)) throw new UserFacingError('Pick the channel to post in.');
-        const { url, messageId } = await savePanel(services, client(), { guild, channelId: v.channelId, draft: panelDraft(v, guild), by });
+        const { url, messageId } = await savePanel(services, client(), { guild, channelId: v.channelId, draft: panelDraft(v, guild, (await services.tickets.settings(guild.id)).topics), by });
         await audit(r, 'Info panel posted', `"${v.title}" in <#${v.channelId}>: ${url}`, guild.id);
         flash(r.session, 'ok', `Posted in #${guild.channels.cache.get(v.channelId)?.name ?? 'the channel'}.`);
         return new Redirect(`/panels/${messageId}`);
@@ -2356,7 +2490,7 @@ export function createDashboard(deps: DashboardDeps) {
     v.channelId = rec.channelId;
     if (f.action === 'preview') return editPanelPage(r, messageId, v);
     try {
-      const draft = panelDraft(v, guild);
+      const draft = panelDraft(v, guild, (await services.tickets.settings(guild.id)).topics);
       let image: ImageFile | undefined;
       if (v.keepImage && !v.imageUrl) {
         const msg = await fetchPanelMessage(client(), rec.guildId, rec.channelId, messageId);
@@ -2370,6 +2504,198 @@ export function createDashboard(deps: DashboardDeps) {
       if (!(err instanceof UserFacingError)) throw err;
       return editPanelPage(r, messageId, v, err.message);
     }
+  }
+
+  // ---------- tickets ----------
+
+  /** The bot's servers where this person has at least `need` (Moderator to read tickets, Administrator to set them up). */
+  async function guildsAt(r: Req, need: number): Promise<Guild[]> {
+    const all = [...(deps.client()?.guilds.cache.values() ?? [])].sort((a, b) => a.name.localeCompare(b.name));
+    const ok = await Promise.all(all.map((g) => canInGuild(r, g.id, need)));
+    return all.filter((_, i) => ok[i]);
+  }
+
+  async function openTicketCount(r: Req): Promise<number> {
+    if (!deps.client()) return 0;
+    const ids = new Set((await guildsAt(r, Tier.Moderator)).map((g) => g.id));
+    return (await services.tickets.list({ status: 'open' })).filter((t) => ids.has(t.guildId)).length;
+  }
+
+  const ticketChannelLink = (t: Ticket) => `https://discord.com/channels/${t.guildId}/${t.channelId}`;
+
+  async function ticketsPage(r: Req): Promise<string> {
+    client();
+    const guilds = await guildsAt(r, Tier.Moderator);
+    if (!guilds.length) {
+      return page(r, {
+        title: 'Tickets',
+        nav: 'tickets',
+        body: html`${pageHead('Tickets')}${card(null, empty('No servers to show', 'You need Moderator or above in one of the bot’s Discord servers to see its tickets.'))}`,
+      });
+    }
+    const want = r.url.searchParams.get('guild') ?? '';
+    const guild = guilds.find((g) => g.id === want) ?? guilds[0]!;
+    const admin = await canInGuild(r, guild.id, Tier.Administrator);
+    const s = await services.tickets.settings(guild.id);
+    const all = await services.tickets.list({ guildId: guild.id });
+    const open = all.filter((t) => t.status === 'open');
+    const closed = all.filter((t) => t.status === 'closed').slice(0, 50);
+    const weekAgo = now() - 7 * 86400_000;
+    const picker =
+      guilds.length > 1
+        ? html`<nav class="tabs" aria-label="Server">${guilds.map((g) => html`<a href="/tickets?guild=${g.id}"${g.id === guild.id ? new Html(' aria-current="page"') : ''}>${g.name}</a>`)}</nav>`
+        : '';
+    const openRows = open.length
+      ? html`<div class="table-wrap"><table><thead><tr><th>Ticket</th><th>Opened by</th><th>Type</th><th>What they need</th><th>Claimed by</th><th>Opened</th><th></th></tr></thead><tbody>${open.map(
+          (t) => html`<tr><td class="nowrap"><a class="strong" href="/tickets/${t.id}">${ticketNo(t.number)}</a></td><td>${t.openerName}</td><td>${t.topic}</td><td class="wrap">${t.subject.slice(0, 140)}${t.subject.length > 140 ? '…' : ''}</td>
+            <td>${t.claimedByName ?? html`<span class="muted">nobody yet</span>`}</td><td class="nowrap">${ago(now() - t.createdAt)}</td>
+            <td class="nowrap right"><a class="btn sm ghost" href="${ticketChannelLink(t)}" target="_blank" rel="noreferrer noopener">Discord ${icon('external', 'ic sm')}</a></td></tr>`,
+        )}</tbody></table></div>`
+      : empty('No open tickets', 'New ones show here as soon as someone opens one.');
+    const closedRows = closed.length
+      ? html`<div class="table-wrap"><table><thead><tr><th>Ticket</th><th>Opened by</th><th>Type</th><th>Closed by</th><th>Reason</th><th>Closed</th></tr></thead><tbody>${closed.map(
+          (t) => html`<tr><td class="nowrap"><a class="strong" href="/tickets/${t.id}">${ticketNo(t.number)}</a></td><td>${t.openerName}</td><td>${t.topic}</td><td>${t.closedByName ?? ''}</td><td class="wrap">${t.reason ?? ''}</td><td class="nowrap">${t.closedAt ? ago(now() - t.closedAt) : ''}</td></tr>`,
+        )}</tbody></table></div>`
+      : empty('No closed tickets yet');
+
+    const categories: Option[] = [...guild.channels.cache.values()]
+      .filter((c) => c.type === ChannelType.GuildCategory)
+      .sort((a, b) => ('position' in a ? a.position : 0) - ('position' in b ? b.position : 0))
+      .map((c) => ({ value: c.id, label: c.name }));
+    const roles = roleOptions(guild);
+    const checked = (on: boolean) => (on ? new Html(' checked') : '');
+    const settingsCard = admin
+      ? card(
+          'Set up',
+          html`<form method="post" action="/tickets">${csrfField(r.session)}<input type="hidden" name="action" value="settings"><input type="hidden" name="guildId" value="${guild.id}">
+          <label class="check"><input type="checkbox" name="enabled" value="1"${checked(s.enabled)}> Tickets are on (the panel buttons work)</label>
+          <div class="fields">
+            ${field('Category for ticket channels', 'categoryId', select('categoryId', categories, s.categoryId, { none: '— none (top of the list) —' }), 'Ticket channels are made here. The bot needs Manage Channels and Manage Roles in it.')}
+            ${field('Log channel', 'logChannelId', select('logChannelId', channelOptions(guild), s.logChannelId), 'Opened and closed notes, with the transcript attached.')}
+            ${field('Open tickets per person', 'maxOpen', html`<input class="num" type="number" id="maxOpen" name="maxOpen" min="1" max="5" step="1" value="${s.maxOpen}">`)}
+          </div>
+          <div class="field"><span class="label">Staff roles</span><p class="hint">They see and answer every ticket. Moderator tier and up always can.</p>
+            <div class="perm-grid">${roles.map((o) => html`<label class="check"><input type="checkbox" name="staff_${o.value}" value="1"${checked(s.staffRoleIds.includes(o.value))}> ${o.label}</label>`)}</div></div>
+          ${field('Ticket types', 'topics', html`<textarea id="topics" name="topics" rows="4" maxlength="800" placeholder="Support&#10;Report a player | Who, what and when&#10;Appeal a ban">${topicsToText(s.topics)}</textarea>`, 'One per line, as Name or Name | hint shown in the form. Up to 5; each gets its own button on a ticket panel.')}
+          ${field('First message', 'welcome', html`<textarea id="welcome" name="welcome" rows="3" maxlength="1000">${s.welcome}</textarea>`, '{user} becomes a mention of whoever opened it, {topic} the ticket type.')}
+          <label class="check"><input type="checkbox" name="pingStaff" value="1"${checked(s.pingStaff)}> Ping the staff roles in each new ticket</label>
+          <label class="check"><input type="checkbox" name="dmTranscript" value="1"${checked(s.dmTranscript)}> DM the transcript to whoever opened it when it closes</label>
+          <div class="btn-row"><button>Save</button><a class="btn secondary" href="/panels/new?guild=${guild.id}&amp;template=tickets">Post a ticket panel</a></div>
+          ${s.updatedBy ? html`<p class="hint">Last changed by ${s.updatedBy}${s.updatedAt ? `, ${ago(now() - s.updatedAt)}` : ''}.</p>` : ''}
+          </form>`,
+        )
+      : '';
+    return page(r, {
+      title: 'Tickets',
+      nav: 'tickets',
+      body: html`${pageHead('Tickets', 'Members open a private ticket with a button on a ticket panel. Closing one saves a transcript here.', admin ? html`<a class="btn" href="/panels/new?guild=${guild.id}&amp;template=tickets">Post a ticket panel</a>` : undefined)}
+      ${picker}
+      <div class="stats">
+        <div class="stat"><span class="stat-n">${open.length}</span><span class="stat-l">open</span></div>
+        <div class="stat"><span class="stat-n">${open.filter((t) => !t.claimedById).length}</span><span class="stat-l">unclaimed</span></div>
+        <div class="stat"><span class="stat-n">${all.filter((t) => t.createdAt >= weekAgo).length}</span><span class="stat-l">opened this week</span></div>
+        <div class="stat"><span class="stat-n">${all.filter((t) => (t.closedAt ?? 0) >= weekAgo).length}</span><span class="stat-l">closed this week</span></div>
+      </div>
+      ${s.enabled ? '' : html`<div class="flash bad" role="status">Tickets are off in ${guild.name}: the panel buttons tell people so.</div>`}
+      ${card(`Open (${open.length})`, openRows, { flush: open.length > 0 })}
+      ${card('Recently closed', closedRows, { flush: closed.length > 0 })}
+      ${settingsCard}`,
+    });
+  }
+
+  async function ticketFor(r: Req, id: string): Promise<Ticket> {
+    const t = await services.tickets.get(id);
+    if (!t) throw new NotFound();
+    if (!(await canInGuild(r, t.guildId, Tier.Moderator))) throw new Forbidden('This needs Moderator (2) or above in that Discord server.');
+    return t;
+  }
+
+  async function ticketPage(r: Req, id: string): Promise<string> {
+    const t = await ticketFor(r, id);
+    const guildName = deps.client()?.guilds.cache.get(t.guildId)?.name ?? t.guildId;
+    const text = t.status === 'closed' ? await services.tickets.transcript(t.id) : null;
+    const facts: [string, string | Html][] = [
+      ['Server', guildName],
+      ['Type', t.topic],
+      ['Opened by', html`${t.openerName} <small class="muted">${t.openerId}</small>`],
+      ['Opened', `${new Date(t.createdAt).toISOString().slice(0, 16).replace('T', ' ')} UTC (${ago(now() - t.createdAt)})`],
+      ['Claimed by', t.claimedByName ?? 'nobody'],
+      ...(t.added.length ? ([['Added', t.added.map((u) => `<@${u}>`).join(', ')]] as [string, string][]) : []),
+      ...(t.status === 'closed'
+        ? ([
+            ['Closed by', t.closedByName ?? ''],
+            ['Closed', t.closedAt ? `${new Date(t.closedAt).toISOString().slice(0, 16).replace('T', ' ')} UTC` : ''],
+            ['Reason', t.reason ?? ''],
+          ] as [string, string][])
+        : []),
+    ];
+    return page(r, {
+      title: `Ticket ${ticketNo(t.number)}`,
+      nav: 'tickets',
+      body: html`${pageHead(`Ticket ${ticketNo(t.number)}`, html`<a href="/tickets?guild=${t.guildId}">Tickets</a> / ${guildName}`, t.status === 'open' ? html`<a class="btn secondary" href="${ticketChannelLink(t)}" target="_blank" rel="noreferrer noopener">Open in Discord ${icon('external', 'ic sm')}</a>` : undefined)}
+      <div class="grid-2">
+        ${card(
+          t.status === 'open' ? 'Open' : 'Closed',
+          html`<dl class="meta">${facts.map(([k, v]) => html`<dt>${k}</dt><dd>${v}</dd>`)}</dl>
+          <h3 class="sub-h">What they need</h3><p class="wrap-pre">${t.subject}</p>`,
+        )}
+        ${
+          t.status === 'open'
+            ? card(
+                'Close it',
+                html`<form method="post" action="/tickets/${t.id}">${csrfField(r.session)}<input type="hidden" name="action" value="close">
+                ${field('Reason', 'reason', html`<input id="reason" name="reason" maxlength="500" placeholder="Optional">`)}
+                <label class="check"><input type="checkbox" name="confirm" value="1" required> Save the transcript and delete the channel</label>
+                <button class="danger">Close ticket</button></form>`,
+              )
+            : ''
+        }
+      </div>
+      ${t.status === 'closed' ? card(`Transcript${t.messageCount !== undefined ? ` (${t.messageCount} message${t.messageCount === 1 ? '' : 's'})` : ''}`, text ? html`<pre class="transcript">${text}</pre>` : empty('No transcript', t.reason ?? 'The channel was gone before it closed.')) : ''}`,
+    });
+  }
+
+  async function ticketsPost(r: Req): Promise<Redirect> {
+    const f = r.form;
+    const by = { id: r.session.user!.id, name: r.session.user!.globalName ?? r.session.user!.username };
+    if (r.url.pathname === '/tickets') {
+      if (f.action !== 'settings') throw new UserFacingError('Unknown action.');
+      const guild = guildOr404(f.guildId ?? '');
+      await needInGuild(r, guild.id, Tier.Administrator, 'Setting up tickets');
+      const back = `/tickets?guild=${guild.id}`;
+      const categoryOk = (id: string | undefined) => (id && guild.channels.cache.get(id)?.type === ChannelType.GuildCategory ? id : undefined);
+      const roleIds = roleOptions(guild).map((o) => o.value).filter((id) => f[`staff_${id}`] === '1');
+      const topics: TicketTopic[] = parseTopics(f.topics ?? '');
+      const maxOpen = Math.min(5, Math.max(1, Math.floor(Number(f.maxOpen) || 1)));
+      const logId = f.logChannelId && channelOptions(guild).some((o) => o.value === f.logChannelId) ? f.logChannelId : undefined;
+      await services.tickets.setSettings(guild.id, {
+        enabled: f.enabled === '1',
+        categoryId: categoryOk(f.categoryId),
+        logChannelId: logId,
+        staffRoleIds: roleIds,
+        topics: topics.length ? topics : DEFAULT_TICKET_SETTINGS.topics,
+        maxOpen,
+        welcome: (f.welcome ?? '').replace(/\r\n?/g, '\n').trim().slice(0, 1000) || DEFAULT_TICKET_SETTINGS.welcome,
+        pingStaff: f.pingStaff === '1',
+        dmTranscript: f.dmTranscript === '1',
+        updatedBy: by.name,
+        updatedAt: now(),
+      });
+      await audit(r, 'Ticket settings changed', `${topics.length || 1} ticket type(s), ${roleIds.length} staff role(s)`, guild.id);
+      flash(r.session, 'ok', 'Saved. Ticket panels already posted pick up new ticket types when you edit and save them.');
+      return new Redirect(back);
+    }
+    const m = /^\/tickets\/([a-f0-9]{6,40})$/.exec(r.url.pathname);
+    if (!m || f.action !== 'close') throw new NotFound();
+    const t = await ticketFor(r, m[1]!);
+    if (f.confirm !== '1') throw new UserFacingError('Tick the box to confirm.');
+    const reason = (f.reason ?? '').trim() || undefined;
+    const ch = await client().channels.fetch(t.channelId).catch(() => null);
+    if (ch?.isSendable()) await ch.send({ content: `🔒 Closed from the dashboard by ${by.name}${reason ? `: ${reason}` : ''}. This channel will be deleted in a few seconds.`, allowedMentions: { parse: [] } }).catch(() => undefined);
+    await closeTicket(services, client(), t, { id: by.id, name: `${by.name} (dashboard)` }, reason, { deleteAfterMs: deps.ticketDeleteMs });
+    await audit(r, 'Ticket closed', `${ticketNo(t.number)} (${t.topic}) opened by ${t.openerName}${reason ? `: ${reason}` : ''}`, t.guildId);
+    flash(r.session, 'ok', `Closed ${ticketNo(t.number)}. The transcript is saved.`);
+    return new Redirect(`/tickets/${t.id}`);
   }
 
   // ---------- actions ----------
@@ -4284,6 +4610,7 @@ export function createDashboard(deps: DashboardDeps) {
       return new Redirect(back.startsWith('/') && !back.startsWith('//') && RETURNABLE.test(back.split('?')[0]!) ? back : '/');
     }
     if (r.method === 'POST' && (path === '/panels' || path.startsWith('/panels/'))) return panelsPost(r);
+    if (r.method === 'POST' && (path === '/tickets' || path.startsWith('/tickets/'))) return ticketsPost(r);
     if (r.method === 'POST') {
       const m = /^\/servers\/(\d{15,25})$/.exec(path);
       let back = path;
@@ -4336,6 +4663,9 @@ export function createDashboard(deps: DashboardDeps) {
     if (path === '/military-police') return mpPage(r);
     if (path === '/audit') return auditPage(r);
     if (path === '/audit.csv') return auditCsv(r);
+    if (path === '/tickets') return ticketsPage(r);
+    const tm = /^\/tickets\/([a-f0-9]{6,40})$/.exec(path);
+    if (tm) return ticketPage(r, tm[1]!);
     if (path === '/panels') return panelsPage(r);
     if (path === '/panels/new') return newPanelPage(r);
     const pm = /^\/panels\/(\d{15,25})$/.exec(path);

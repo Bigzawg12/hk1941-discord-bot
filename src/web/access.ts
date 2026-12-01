@@ -29,6 +29,7 @@ export const PERMS = [
   ['points', 'Change point values and rank requirements'],
   ['groups', 'Add groups and change their settings (and change ranks in every group)'],
   ['discord', 'Posts, panels, Discord servers, rank binds and linked accounts'],
+  ['tickets', 'See support tickets and their transcripts, close them, and set tickets up (in servers where they’re Administrator)'],
   ['audit', 'See the audit log'],
   ['site', 'Edit the public page'],
   ['access', 'Change who has access, roles and permissions'],
@@ -89,7 +90,7 @@ export const DEFAULT_ROLES: RoleDef[] = [
     name: 'Admin',
     builtIn: true,
     priority: 30,
-    perms: ['view', 'groups.all', 'rank.request', 'rank.change', 'rank.approve', 'rank.bulk', 'applications', 'events', 'loa', 'points', 'groups', 'discord', 'audit', 'site'],
+    perms: ['view', 'groups.all', 'rank.request', 'rank.change', 'rank.approve', 'rank.bulk', 'applications', 'events', 'loa', 'points', 'groups', 'discord', 'tickets', 'audit', 'site'],
   },
   { id: 'officer', name: 'Officer', builtIn: true, priority: 20, perms: ['view', 'rank.request', 'events', 'loa'] },
   { id: 'viewer', name: 'Viewer', builtIn: true, priority: 10, perms: ['view'] },
@@ -99,7 +100,7 @@ export const DEFAULT_ROLES: RoleDef[] = [
  * Permissions added after roles were introduced. A settings file saved before `known` existed is
  * taken to know every permission except these.
  */
-const ADDED_LATER: Perm[] = ['site', 'loa'];
+const ADDED_LATER: Perm[] = ['site', 'loa', 'tickets'];
 
 /**
  * A built-in role gets each permission it has by default that didn't exist when the settings were
@@ -267,6 +268,7 @@ export function permsNeeded(method: string, path: string, action?: string): Perm
   if (path === '/access' || path.startsWith('/access/')) return ['access'];
   if (path === '/site') return ['site'];
   if (path === '/status') return ['groups', 'discord'];
+  if (/^\/tickets(\/|$)/.test(path)) return ['tickets'];
   if (/^\/(approvals|panels|servers|links|reports)(\/|$)/.test(path)) return ['discord'];
   if (/^\/audit(\/|$|\.csv)/.test(path)) return ['audit'];
   if (path === '/promotions' && post) {

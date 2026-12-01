@@ -118,6 +118,7 @@ export interface NavCounts {
   approvals?: number;
   requests?: number;
   leave?: number;
+  tickets?: number;
 }
 
 /**
@@ -189,9 +190,10 @@ ${
     ${item('/groups', 'Groups', 'groups')}
     ${item('/events', 'Events', 'events')}
     ${item('/loa', 'Leave', 'loa', opts.counts?.leave)}
-    ${can('discord') ? html`<div class="nav-section">Discord</div>` : ''}
+    ${can('discord') || can('tickets') ? html`<div class="nav-section">Discord</div>` : ''}
     ${item('/approvals', 'Approvals', 'approvals', opts.counts?.approvals, 'discord')}
     ${item('/panels', 'Panels', 'panels', undefined, 'discord')}
+    ${item('/tickets', 'Tickets', 'tickets', opts.counts?.tickets, 'tickets')}
     ${item('/servers', 'Servers', 'servers', undefined, 'discord')}
     ${item('/links', 'Linked accounts', 'links', undefined, 'discord')}
     ${item('/reports', 'Weekly report', 'reports', undefined, 'discord')}
@@ -497,6 +499,9 @@ progress::-moz-progress-bar{background:var(--ink-2);border-radius:999px}
 .progress-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:14px;margin-bottom:16px}
 .label{display:block;font-size:.8rem;font-weight:500;color:var(--muted);margin-bottom:4px}
 .sub-h{font-size:.86rem;font-weight:600;color:var(--ink);margin:18px 0 6px}
+.wrap-pre{white-space:pre-wrap;margin:0}
+.act-hint{display:block;font-weight:400;font-size:.8rem;color:var(--muted);margin-top:1px}
+.transcript{white-space:pre-wrap;word-break:break-word;font-size:.8rem;line-height:1.5;max-height:70vh;overflow:auto;margin:0;padding:14px;background:var(--panel-2);border-radius:var(--r-sm)}
 .list.compact li{padding:7px 0;font-size:.9rem}
 .tags{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0 0}
 table.kv td{padding:6px 0;border-bottom:1px solid var(--line)}
@@ -724,6 +729,8 @@ a.plain:hover{text-decoration:underline}
 .dc-btn{display:inline-flex;align-items:center;gap:6px;background:#4e5058;color:#fff;text-decoration:none;border-radius:3px;padding:5px 14px;font-weight:500;font-size:.86rem}
 .dc-btn:hover{background:#6d6f78}
 .dc-btn .ic{display:inline}
+.dc-btn.dc-primary{background:#5865f2}.dc-btn.dc-success{background:#248046}.dc-btn.dc-danger{background:#da373c}.dc-btn.dc-secondary{background:#4e5058}
+span.dc-btn:hover{filter:none}
 .dc .flash{margin:10px 0 0;background:#2b2d31;border-color:#3f4147;color:#dbdee1}
 
 /* sign in */
