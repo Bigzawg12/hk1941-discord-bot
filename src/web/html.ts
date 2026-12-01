@@ -595,8 +595,12 @@ fieldset.group-picks .check{margin:0}
 .pub-div img,.pub-div .server-ph{width:48px;height:48px;border-radius:6px;flex:none}
 .pub-div b{display:block}
 .pub-div small{color:var(--muted);display:block;margin:2px 0 8px}
-.pub-ranks{columns:4 200px;column-gap:24px;margin:0;padding:0;list-style:none}
-.pub-ranks li{break-inside:avoid;display:flex;justify-content:space-between;gap:10px;padding:8px 0;border-bottom:1px solid var(--line);font-size:.92rem}
+.pub-bands{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:28px 28px;align-items:start}
+.pub-band h3{margin:0 0 4px;font-size:.78rem;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--ink-2);padding-bottom:8px;border-bottom:1px solid var(--line-2,var(--line))}
+.pub-band h3 small{display:block;margin-top:3px;font-size:.74rem;font-weight:500;letter-spacing:0;text-transform:none;color:var(--muted)}
+.pub-ranks{margin:0;padding:0;list-style:none}
+.pub-ranks li:last-child{border-bottom:0}
+.pub-ranks li{display:flex;justify-content:space-between;gap:10px;padding:8px 0;border-bottom:1px solid var(--line);font-size:.92rem}
 .pub-ranks li span{color:var(--muted);font-variant-numeric:tabular-nums}
 .pub-foot{padding:28px 0 40px;color:var(--muted);font-size:.85rem}
 .pub-foot .pub-wrap{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}

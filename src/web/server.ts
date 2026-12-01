@@ -66,7 +66,7 @@ import {
 } from './html.js';
 import { AccessStore, checkAccess, isPerm, PERM_HINT, PERM_KEYS, PERMS, permsFor, permsNeeded, type AccessCheck, type AccessSettings, type Perm, type PersonAccess, type RoleDef } from './access.js';
 import { discordMarkdown } from './markdown.js';
-import { isInvite, parseHosts, PublicSiteStore, requestHost, type PublicSiteSettings } from './publicSite.js';
+import { isInvite, parseHosts, PublicSiteStore, rankBands, requestHost, type PublicSiteSettings } from './publicSite.js';
 import { describeResult } from '../bridge/client.js';
 import type { StoredAudit } from '../discord/audit.js';
 import type { GameEvent } from '../roblox/globalData.js';
@@ -4107,8 +4107,11 @@ export function createDashboard(deps: DashboardDeps) {
       ${
         ranks.length
           ? html`<section class="pub-section"><div class="pub-wrap">
-          <h2>Ranks</h2><p class="pub-lead">Earn points by playing, training and taking part in events to move up.</p>
-          <ul class="pub-ranks">${ranks.map((x) => html`<li>${x.name}${x.memberCount ? html`<span>${x.memberCount.toLocaleString('en-US')}</span>` : ''}</li>`)}</ul>
+          <h2>Ranks</h2><p class="pub-lead">Earn points by playing, training and taking part in events to move up to Chief Warrant Officer. Officers are chosen by command.</p>
+          <div class="pub-bands">${rankBands(ranks).map(
+            (band) => html`<div class="pub-band"><h3>${band.title}<small>${band.note}</small></h3>
+              <ul class="pub-ranks">${band.ranks.map((x) => html`<li>${x.name}${x.memberCount ? html`<span>${x.memberCount.toLocaleString('en-US')}</span>` : ''}</li>`)}</ul></div>`,
+          )}</div>
         </div></section>`
           : ''
       }

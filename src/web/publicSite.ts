@@ -95,3 +95,39 @@ export class PublicSiteStore {
     await this.writing;
   }
 }
+
+/** Rank bands for the public page, top down. A rank goes in the first band whose pattern matches its name. */
+const RANK_BANDS: [string, string, RegExp][] = [
+  ['Command', 'Appointments', /governor|chief of/i],
+  ['General officers', 'Chosen by command', /general|brigadier|commodore/i],
+  ['Senior officers', 'Chosen by command', /colonel|major/i],
+  ['Junior officers', 'Chosen by command', /captain|lieutenant|officer cadet/i],
+  ['Warrant officers', 'Earned with points', /warrant/i],
+  ['NCOs', 'Earned with points', /sergeant|corporal/i],
+  ['Enlisted', 'Where everyone starts', /private|recruit|trooper|gunner|sapper|bmq|basic|qualification/i],
+];
+
+export interface RankBand<T> {
+  title: string;
+  note: string;
+  ranks: T[];
+}
+
+/**
+ * Sort ranks (highest first) into bands like "Senior officers". A rank whose name matches no band
+ * joins the band of the rank above it, so custom names never fall out of the list.
+ */
+export function rankBands<T extends { rank: number; name: string }>(ranks: T[]): RankBand<T>[] {
+  const out: RankBand<T>[] = [];
+  let at = -1;
+  for (const r of [...ranks].sort((a, b) => b.rank - a.rank)) {
+    const i = RANK_BANDS.findIndex(([, , re]) => re.test(r.name));
+    if (i >= 0 && i !== at) at = i;
+    else if (at < 0) at = 0;
+    const [title, note] = RANK_BANDS[at]!;
+    const last = out[out.length - 1];
+    if (last && last.title === title) last.ranks.push(r);
+    else out.push({ title, note, ranks: [r] });
+  }
+  return out;
+}
