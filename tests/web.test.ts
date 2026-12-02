@@ -205,6 +205,31 @@ describe('admin dashboard', () => {
     expect(Buffer.from(await logo.arrayBuffer()).subarray(1, 4).toString()).toBe('PNG');
   });
 
+  it('access: deleting someone’s data removes their link, leave, applications, requests and tickets', async () => {
+    const { signIn, csrf, post, req, services } = await start();
+    await signIn();
+    const who = '555000000000000001';
+    await services.links.linkVerified(who, { id: 4242, name: 'Pte_Gone' }, 'manual');
+    await services.leave.put({ id: 'l1', robloxId: 4242, robloxName: 'Pte_Gone', from: '2026-12-01', to: '2026-12-10', reason: 'x', createdAt: 1, status: 'pending' });
+    await services.leave.put({ id: 'l2', robloxId: 77, robloxName: 'Other', from: '2026-12-01', to: '2026-12-10', reason: 'x', createdAt: 1, status: 'pending' });
+    await services.tickets.create({ id: 'abc001', guildId: IDS.guild, channelId: '1', openerId: who, openerName: 'Pte_Gone', topicId: 's', topic: 'Support', subject: 'hi', status: 'closed', createdAt: 1, added: [] });
+    await services.tickets.saveTranscript('abc001', 'transcript');
+    expect(await (await req('/access')).text()).toContain('Delete someone’s data');
+    const token = await csrf('/access');
+    // the box must be ticked
+    await post('/access', { _csrf: token, action: 'forget', discordId: who });
+    expect(await services.links.get(who)).not.toBeNull();
+    await post('/access', { _csrf: token, action: 'forget', discordId: who, confirm: '1' });
+    expect(await services.links.get(who)).toBeNull();
+    expect((await services.leave.list()).map((l) => l.id)).toEqual(['l2']);
+    expect(await services.tickets.get('abc001')).toBeNull();
+    expect(await services.tickets.transcript('abc001')).toBeNull();
+    expect(await (await req('/access')).text()).toContain('Deleted the account link, 1 leave request, 1 ticket and transcript.');
+    const [entry] = await services.audit.list();
+    expect(entry).toMatchObject({ action: 'Data deleted on request' });
+    expect(entry!.detail).toContain('Discord 555000000000000001, Roblox 4242');
+  });
+
   it('panels: templates fill the form, and a ticket panel gets a button per ticket type', async () => {
     const { signIn, csrf, post, req, services, fc } = await start();
     await signIn();

@@ -1,4 +1,4 @@
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
 /**
@@ -187,6 +187,21 @@ export class TicketStore {
       .filter((t) => (!filter.guildId || t.guildId === filter.guildId) && (!filter.status || t.status === filter.status) && (!filter.openerId || t.openerId === filter.openerId))
       .sort((a, b) => b.createdAt - a.createdAt)
       .map((t) => ({ ...t, added: [...t.added] }));
+  }
+
+  /** Delete every ticket someone opened, with the transcripts (a data deletion request). Returns how many. */
+  async forget(discordId: string): Promise<number> {
+    const data = await this.load();
+    const gone = data.tickets.filter((t) => t.openerId === discordId);
+    if (!gone.length) return 0;
+    data.tickets = data.tickets.filter((t) => t.openerId !== discordId);
+    for (const t of gone) {
+      this.transcripts.delete(t.id);
+      const dir = this.transcriptDir;
+      if (dir) await rm(join(dir, `${t.id.replace(/[^a-z0-9]/gi, '')}.txt`), { force: true });
+    }
+    await this.save();
+    return gone.length;
   }
 
   async saveTranscript(id: string, text: string): Promise<void> {

@@ -1039,6 +1039,28 @@ describe('the public page', () => {
     expect((await fetch(`${base}/`, { redirect: 'manual' })).headers.get('location')).toBe('/login');
   });
 
+  it('privacy and terms are open to everyone, on both addresses, with the contact filled in', async () => {
+    const { post } = await start();
+    const res = await post('/site', { enabled: '1', hosts: '1940canada.com', title: 'Hong Kong 1941', intro: 'Hello.', contact: 'privacy@example.com', discordInvite: 'https://discord.gg/abc123' });
+    const base = new URL(res.url).origin;
+    for (const headers of [PUBLIC, {}]) {
+      const p = await fetch(`${base}/privacy`, { headers, redirect: 'manual' });
+      expect(p.status).toBe(200);
+      const text = await p.text();
+      expect(text).toContain('<h1>Privacy</h1>');
+      expect(text).toContain('href="mailto:privacy@example.com"');
+      expect(text).toContain('href="https://discord.gg/abc123"');
+      const t = await fetch(`${base}/terms`, { headers, redirect: 'manual' });
+      expect(t.status).toBe(200);
+      expect(await t.text()).toContain('<h1>Terms</h1>');
+    }
+    const home = await (await fetch(`${base}/`, { headers: PUBLIC })).text();
+    expect(home).toContain('href="/privacy"');
+    expect(home).toContain('href="/terms"');
+    expect(await (await fetch(`${base}/login`)).text()).toContain('href="/privacy"');
+    expect((await fetch(`${base}/privacy`, { method: 'POST' })).status).toBe(405);
+  });
+
   it('checks the settings, and only people with the site permission can change them', async () => {
     const { req, post, as, services } = await start();
     expect(await (await req('/site')).text()).toContain('Public page');

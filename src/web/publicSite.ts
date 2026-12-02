@@ -14,6 +14,8 @@ export interface PublicSiteSettings {
   /** a few paragraphs, separated by blank lines */
   intro: string;
   discordInvite?: string;
+  /** how to reach staff about privacy and data deletion (an email, or a few words); shown on /privacy and /terms */
+  contact?: string;
   showEvents: boolean;
   showDivisions: boolean;
   showRanks: boolean;

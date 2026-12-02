@@ -26,6 +26,8 @@ import type { ImageFile } from '../posts/images.js';
 import { actionButtons, fetchPanelMessage, PANEL_ACTION_KEYS, PANEL_ACTIONS, readPanel, savePanel, type PanelActionKey } from '../posts/panels.js';
 import { DEFAULT_TICKET_SETTINGS, parseTopics, ticketNo, topicsToText, type Ticket, type TicketTopic } from '../tickets/store.js';
 import { closeTicket } from '../tickets/tickets.js';
+import { describeForget, forgetPerson } from '../privacy/forget.js';
+import { privacyBody, termsBody } from './legal.js';
 import {
   collapseText,
   COLOUR_CHOICES,
@@ -69,7 +71,7 @@ import {
 } from './html.js';
 import { AccessStore, checkAccess, isPerm, PERM_HINT, PERM_KEYS, PERMS, permsFor, permsNeeded, type AccessCheck, type AccessSettings, type Perm, type PersonAccess, type RoleDef } from './access.js';
 import { discordMarkdown } from './markdown.js';
-import { isInvite, parseHosts, PublicSiteStore, rankBands, requestHost, type PublicSiteSettings } from './publicSite.js';
+import { DEFAULT_PUBLIC_SITE, isInvite, parseHosts, PublicSiteStore, rankBands, requestHost, type PublicSiteSettings } from './publicSite.js';
 import { describeResult } from '../bridge/client.js';
 import type { StoredAudit } from '../discord/audit.js';
 import type { GameEvent } from '../roblox/globalData.js';
@@ -445,6 +447,7 @@ export function createDashboard(deps: DashboardDeps) {
             : html`<p class="muted">Sign in with your Discord account to continue.</p>`
         }
         <a class="btn" href="/auth/discord">Sign in with Discord</a>
+        <p class="login-legal"><a href="/privacy">Privacy</a> · <a href="/terms">Terms</a></p>
       </div></div>`,
     });
   }
@@ -3463,6 +3466,17 @@ export function createDashboard(deps: DashboardDeps) {
         html`<form method="post" action="/access">${csrfField(r.session)}<input type="hidden" name="action" value="scope">
           <label class="check"><input type="checkbox" name="scopeByMembership" value="1"${settings.scopeByMembership ? new Html(' checked') : ''}> People without “See every group” only see the groups they’re a member of on Roblox (unless their own list says otherwise)</label>
           <div class="btn-row"><button class="secondary">Save</button></div></form>`,
+      )}
+      ${card(
+        'Delete someone’s data',
+        html`<p class="muted">For a data deletion request (see the <a href="/privacy" target="_blank" rel="noopener">privacy page</a>). Removes their account link, leave requests, division applications, promotion requests about them, and every ticket they opened with its transcript. The audit log and rank history stay, as the privacy page says. Give either ID; a linked account fills in the other.</p>
+        <form method="post" action="/access">${csrfField(r.session)}<input type="hidden" name="action" value="forget">
+          <div class="fields">
+            ${field('Discord user ID', 'forgetDiscord', html`<input id="forgetDiscord" name="discordId" pattern="\\d{15,25}" placeholder="Right-click them → Copy User ID">`)}
+            ${field('Roblox username or ID', 'forgetRoblox', html`<input id="forgetRoblox" name="roblox" maxlength="40" placeholder="e.g. Pte_Jones">`)}
+          </div>
+          <label class="check"><input type="checkbox" name="confirm" value="1" required> Delete it for good (it can’t be undone)</label>
+          <div class="btn-row"><button class="danger">Delete their data</button></div></form>`,
       )}`,
     });
   }
@@ -3500,6 +3514,28 @@ export function createDashboard(deps: DashboardDeps) {
       await accessStore.set(settings);
       await audit(r, 'Dashboard group limits changed', settings.scopeByMembership ? 'Only their own groups' : 'Off');
       flash(r.session, 'ok', 'Saved. It applies the next time each person’s access is checked (within a few minutes).');
+      return '/access';
+    }
+    if (f.action === 'forget') {
+      if (f.confirm !== '1') throw new UserFacingError('Tick the box to confirm.');
+      const discordId = (f.discordId ?? '').trim() || undefined;
+      if (discordId && !/^\d{15,25}$/.test(discordId)) throw new UserFacingError('That isn’t a Discord user ID.');
+      const rb = (f.roblox ?? '').trim();
+      let robloxId: number | undefined;
+      if (rb) {
+        if (/^\d{1,15}$/.test(rb)) robloxId = Number(rb);
+        else {
+          const u = await services.users.resolve(rb);
+          if (!u) throw new UserFacingError(`No Roblox user called "${rb.slice(0, 40)}".`);
+          robloxId = u.id;
+        }
+      }
+      if (!discordId && !robloxId) throw new UserFacingError('Give a Discord user ID or a Roblox username.');
+      const done = await forgetPerson(services, { discordId, robloxId });
+      const text = describeForget(done);
+      // the audit line names the IDs only, so the request itself can be shown to have been done
+      await audit(r, 'Data deleted on request', `${done.discordId ? `Discord ${done.discordId}` : ''}${done.discordId && done.robloxId ? ', ' : ''}${done.robloxId ? `Roblox ${done.robloxId}` : ''}: ${text}`);
+      flash(r.session, 'ok', text);
       return '/access';
     }
     void by;
@@ -4365,6 +4401,29 @@ export function createDashboard(deps: DashboardDeps) {
   /** Rendered public page, kept a few minutes so visitors don't each cost Roblox calls. */
   const publicCache = new TtlCache<string, string>(5 * 60_000, 4, deps.now);
 
+  function publicFoot(settings: PublicSiteSettings): Html {
+    return html`<footer class="pub-foot"><div class="pub-wrap"><span>${settings.title} is a fan-made Roblox group and isn’t affiliated with Roblox Corporation, Discord or the Canadian Armed Forces.</span>
+      <span class="pub-foot-links"><a href="/privacy">Privacy</a><a href="/terms">Terms</a><a href="${cfg.publicUrl}/login">Staff sign in</a></span></div></footer>`;
+  }
+
+  /** /privacy and /terms: on every address, without signing in. */
+  async function legalPage(kind: 'privacy' | 'terms'): Promise<string> {
+    const settings = await publicSite.get().catch(() => DEFAULT_PUBLIC_SITE);
+    const info = { name: settings.title, contact: settings.contact, discordInvite: settings.discordInvite };
+    const body = html`<header class="pub-top"><div class="pub-wrap">
+        <a class="pub-brand" href="/">${LOGO ? html`<img src="/static/logo.png" alt="" width="28" height="28">` : ''}<span>${settings.title}</span></a>
+        <a class="btn sm ghost" href="${cfg.publicUrl}/login">Staff sign in</a>
+      </div></header>
+      <main class="pub-wrap legal">${kind === 'privacy' ? privacyBody(info) : termsBody(info)}</main>
+      ${publicFoot(settings)}`;
+    return publicLayout({
+      title: `${kind === 'privacy' ? 'Privacy' : 'Terms'} · ${settings.title}`,
+      description: kind === 'privacy' ? `What ${settings.title} keeps about you, and how to have it deleted.` : `The terms for ${settings.title}’s Discord bot, game and website.`,
+      site: settings.hosts[0] ? `https://${settings.hosts[0]}` : cfg.publicUrl,
+      body,
+    });
+  }
+
   async function publicPage(settings: PublicSiteSettings): Promise<string> {
     const hit = publicCache.get('page');
     if (hit) return hit;
@@ -4441,7 +4500,7 @@ export function createDashboard(deps: DashboardDeps) {
         </div></section>`
           : ''
       }
-      <footer class="pub-foot"><div class="pub-wrap"><span>${settings.title} is a fan-made Roblox group and isn’t affiliated with Roblox Corporation.</span><a href="${cfg.publicUrl}/login">Staff sign in</a></div></footer>`;
+      ${publicFoot(settings)}`;
 
     const out = publicLayout({ title: settings.title, description, site: settings.hosts[0] ? `https://${settings.hosts[0]}` : cfg.publicUrl, body });
     publicCache.set('page', out);
@@ -4467,6 +4526,7 @@ export function createDashboard(deps: DashboardDeps) {
         html`<div class="fields">
           ${field('Title', 'title', html`<input id="title" name="title" maxlength="60" required value="${st.title}">`)}
           ${field('Discord invite (optional)', 'discordInvite', html`<input id="discordInvite" name="discordInvite" value="${st.discordInvite ?? ''}" placeholder="https://discord.gg/…">`, 'Use an invite that doesn’t expire.')}
+          ${field('Privacy contact (optional)', 'contact', html`<input id="contact" name="contact" maxlength="120" value="${st.contact ?? ''}" placeholder="an email address, or e.g. DM a Colonel or above">`, 'How people reach you about their data, shown on the privacy and terms pages (/privacy, /terms) next to “open a support ticket”. Deletion requests are carried out on the Access page.')}
         </div>
         ${field('Introduction', 'intro', html`<textarea id="intro" name="intro" rows="6" maxlength="1500">${st.intro}</textarea>`, 'Leave a blank line between paragraphs. The first one is also what link previews show.')}`,
       )}
@@ -4499,6 +4559,7 @@ export function createDashboard(deps: DashboardDeps) {
       title,
       intro: (f.intro ?? '').replace(/\r\n/g, '\n').trim().slice(0, 1500),
       discordInvite: invite || undefined,
+      contact: (f.contact ?? '').trim().slice(0, 120) || undefined,
       showEvents: f.showEvents === '1',
       showDivisions: f.showDivisions === '1',
       showRanks: f.showRanks === '1',
@@ -4706,6 +4767,19 @@ export function createDashboard(deps: DashboardDeps) {
     if (url.pathname === '/health') {
       res.writeHead(200, { ...headers, 'content-type': 'text/plain' });
       res.end('ok');
+      return;
+    }
+    // privacy and terms: everywhere, no sign-in
+    if (url.pathname === '/privacy' || url.pathname === '/terms') {
+      const method = (req.method ?? 'GET').toUpperCase();
+      if (method !== 'GET' && method !== 'HEAD') {
+        res.writeHead(405, { ...headers, allow: 'GET' });
+        res.end();
+        return;
+      }
+      const body = await legalPage(url.pathname === '/privacy' ? 'privacy' : 'terms');
+      res.writeHead(200, { ...headers, 'content-type': 'text/html; charset=utf-8', 'cache-control': 'public, max-age=300' });
+      res.end(method === 'HEAD' ? undefined : body);
       return;
     }
     // the public page: at its own addresses, and at /welcome

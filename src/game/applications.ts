@@ -61,6 +61,25 @@ export class ApplicationStore {
     items.set(a.id, structuredClone(a));
     const now = Date.now();
     for (const [id, x] of items) if (x.status !== 'pending' && now - (x.decidedAt ?? x.createdAt) > ApplicationStore.KEEP_MS) items.delete(id);
+    await this.persist();
+  }
+
+  /** Delete everything about one person (a data deletion request). Returns how many went. */
+  async forget(robloxId: number): Promise<number> {
+    const items = await this.load();
+    let n = 0;
+    for (const [id, x] of items) {
+      if (x.robloxId === robloxId) {
+        items.delete(id);
+        n++;
+      }
+    }
+    if (n) await this.persist();
+    return n;
+  }
+
+  private async persist(): Promise<void> {
+    const items = await this.load();
     if (!this.file) return;
     const file = this.file;
     const body = JSON.stringify({ version: 1, applications: [...items.values()] }, null, 2);

@@ -164,6 +164,16 @@ export class LeaveStore {
     await this.save();
   }
 
+  /** Delete one person's leave (a data deletion request). Returns how many went. */
+  async forget(robloxId: number): Promise<number> {
+    const data = await this.load();
+    const before = data.items.length;
+    data.items = data.items.filter((l) => l.robloxId !== robloxId);
+    const n = before - data.items.length;
+    if (n) await this.save();
+    return n;
+  }
+
   /** Newest first. */
   async list(filter: { robloxId?: number; status?: LeaveStatus } = {}): Promise<Leave[]> {
     return (await this.load()).items

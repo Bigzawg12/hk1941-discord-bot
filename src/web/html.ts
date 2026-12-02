@@ -610,6 +610,16 @@ fieldset.group-picks .check{margin:0}
 .pub-foot{padding:28px 0 40px;color:var(--muted);font-size:.85rem}
 .pub-foot .pub-wrap{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
 .pub-foot a{color:var(--muted)}
+.pub-foot-links{display:flex;gap:18px;flex-wrap:wrap}
+.legal{max-width:760px;padding-top:36px;padding-bottom:56px;line-height:1.65}
+.legal h1{font-size:1.9rem;margin:0 0 4px}
+.legal .legal-date{color:var(--muted);margin:0 0 24px;font-size:.9rem}
+.legal h2{font-size:1.1rem;margin:30px 0 8px}
+.legal ul{padding-left:20px;margin:0}
+.legal li{margin:0 0 8px}
+.legal a{color:var(--link)}
+.login-legal{margin:18px 0 0;font-size:.82rem;color:var(--muted)}
+.login-legal a{color:var(--muted)}
 @media (max-width:720px){.pub-hero{padding:40px 0 32px}.pub-hero .pub-wrap{grid-template-columns:1fr}.pub-crest{width:110px;height:110px;order:-1}.pub-hero h1{font-size:1.8rem}.pub-events li{grid-template-columns:1fr;gap:6px}.pub-wrap{padding:0 16px}}
 .next-need{margin:6px 0 0;color:var(--ink-2)}
 /* phones: menu button, stacked forms, table rows as cards. Desktop is unchanged. */
