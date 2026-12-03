@@ -44,7 +44,7 @@ import {
 } from '../posts/render.js';
 import type { PendingPost } from '../posts/store.js';
 import { approverTier, decideFromDashboard, DEFAULT_APPROVER_TIER, newToken } from '../posts/workflow.js';
-import { isDeveloperRole, type GroupInfo, type GroupMember, type GroupRole } from '../roblox/groups.js';
+import type { GroupInfo, GroupMember, GroupRole } from '../roblox/groups.js';
 import type { FetchLike } from '../roblox/http.js';
 import { profileUrl } from '../roblox/users.js';
 import type { Services } from '../types.js';
@@ -322,8 +322,7 @@ export function createDashboard(deps: DashboardDeps) {
     if (!to) throw new UserFacingError('That rank can’t be given out.');
     const from = await services.groups.rankIn(o.groupId, o.userId, { fresh: true });
     if (from.rank === 0) throw new UserFacingError('They aren’t in that group.');
-    if (isDeveloperRole(from.roleName)) throw new UserFacingError(`They’re ${from.roleName}. Developer ranks are left alone.`);
-    if (o.expectRoleId !== undefined && from.roleId !== o.expectRoleId) throw new UserFacingError(`Their rank changed in the meantime (now ${from.roleName}).`);
+    if (o.expectRoleId !== undefined && from.roleId !== o.expectRoleId && !from.roleIds?.includes(o.expectRoleId)) throw new UserFacingError(`Their rank changed in the meantime (now ${from.roleName}).`);
     if (from.roleId === to.id) throw new UserFacingError(`They are already ${to.name}.`);
     const open = (await services.promotionRequests.list({ status: 'pending', userId: o.userId })).find((x) => x.groupId === o.groupId && x.toRoleId === to.id);
     if (open) throw new UserFacingError(`There’s already a request for that, waiting since ${ago(now() - open.createdAt)}.`);

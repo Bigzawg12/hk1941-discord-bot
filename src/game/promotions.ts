@@ -3,7 +3,7 @@ import { dirname } from 'node:path';
 import type { Client } from 'discord.js';
 import { syncEverywhere } from '../linking/memberSync.js';
 import { Tier } from '../permissions/tiers.js';
-import { DEVELOPER_ROLE, isDeveloperRole, type GroupRole, type UserRank } from '../roblox/groups.js';
+import { DEVELOPER_ROLE, type GroupRole, type UserRank } from '../roblox/groups.js';
 import type { RobloxUser } from '../roblox/users.js';
 import type { Services } from '../types.js';
 import { mapLimit } from '../util/cache.js';
@@ -232,8 +232,7 @@ export async function changeRank(
   if (!to) throw new UserFacingError('That rank no longer exists, or can’t be given out.');
   const from = await services.groups.rankIn(group, opts.userId, { fresh: true });
   if (from.rank === 0) throw new UserFacingError('They aren’t in the army group. They need to join it first.');
-  if (isDeveloperRole(from.roleName)) throw new UserFacingError(`They’re ${from.roleName}. Developer ranks are left alone: change them on the Roblox group page if needed.`);
-  if (opts.expectRoleId !== undefined && from.roleId !== opts.expectRoleId) {
+  if (opts.expectRoleId !== undefined && from.roleId !== opts.expectRoleId && !from.roleIds?.includes(opts.expectRoleId)) {
     throw new UserFacingError(`Their rank changed in the meantime (now ${from.roleName}). Check again before changing it.`);
   }
   if (from.roleId === to.id) throw new UserFacingError(`They are already ${to.name}.`);

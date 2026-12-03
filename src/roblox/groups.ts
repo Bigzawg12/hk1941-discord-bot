@@ -23,13 +23,18 @@ export interface UserRank {
   rank: number;
   roleId: number;
   roleName: string;
+  /** every role they hold in the group, when Open Cloud said (groups allow several roles per member) */
+  roleIds?: number[];
 }
 
 export interface Membership {
   /** e.g. "groups/409406376/memberships/abc" */
   path: string;
   userId: number;
+  /** their highest role (Roblox's "role" field) */
   roleId: number;
+  /** every role they hold */
+  roleIds: number[];
 }
 
 interface LegacyUserGroups {
@@ -42,7 +47,7 @@ interface CloudRoles {
 }
 
 interface CloudMemberships {
-  groupMemberships?: { path?: string; user?: string; role?: string; createTime?: string }[];
+  groupMemberships?: { path?: string; user?: string; role?: string; roles?: string[]; createTime?: string }[];
   nextPageToken?: string;
 }
 
@@ -74,6 +79,18 @@ export interface GroupMember {
 /** Developer roles ("Developer", "Lead Developer", "Dev"...): the bot never moves anyone into or out of one. */
 export const DEVELOPER_ROLE = /\bdev[a-z]*\b/i;
 export const isDeveloperRole = (name: string | undefined): boolean => DEVELOPER_ROLE.test(name ?? '');
+
+/** A rung on the rank ladder: in the group (not guest), below owner, and not a developer role. */
+export const isRankRole = (r: Pick<GroupRole, 'name' | 'rank'>): boolean => r.rank > 0 && r.rank < 255 && !isDeveloperRole(r.name);
+
+/**
+ * Someone's rank among the roles they hold: their highest rank role (developer roles don't
+ * count), else their highest role of any kind (e.g. the owner, or someone who is only a Developer).
+ */
+export function rankRole(roles: GroupRole[], held: number[]): GroupRole | undefined {
+  const mine = roles.filter((r) => held.includes(r.id)).sort((a, b) => b.rank - a.rank);
+  return mine.find((r) => r.rank === 255) ?? mine.find(isRankRole) ?? mine[0];
+}
 
 const lastNumber = (s: string | undefined): number => {
   const m = /(\d+)\s*$/.exec(s ?? '');
@@ -113,8 +130,8 @@ export class GroupsClient {
       try {
         const m = await this.findMembership(groupId, userId);
         if (!m) return { groupId, rank: 0, roleId: 0, roleName: 'Guest' };
-        const role = (await this.listRoles(groupId)).find((r) => r.id === m.roleId);
-        if (role) return { groupId, rank: role.rank, roleId: role.id, roleName: role.name };
+        const role = rankRole(await this.listRoles(groupId), m.roleIds);
+        if (role) return { groupId, rank: role.rank, roleId: role.id, roleName: role.name, roleIds: m.roleIds };
       } catch {
         // no key, no access to this group, or Roblox is down: use the public API below
       }
@@ -155,7 +172,9 @@ export class GroupsClient {
     });
     const m = res.data?.groupMemberships?.find((x) => lastNumber(x.user) === userId);
     if (!m?.path) return null;
-    return { path: m.path, userId: lastNumber(m.user), roleId: lastNumber(m.role) };
+    const roleId = lastNumber(m.role);
+    const roleIds = (m.roles ?? []).map(lastNumber).filter((id) => id > 0);
+    return { path: m.path, userId: lastNumber(m.user), roleId, roleIds: roleIds.length ? roleIds : [roleId] };
   }
 
   /** User IDs holding one role (paged, up to `max`). */
@@ -256,20 +275,25 @@ export class GroupsClient {
     this.groupCache.delete(groupId);
   }
 
-  /** Change a member's role (promotion / demotion). Throws if they aren't in the group. */
+  /**
+   * Change a member's rank (promotion / demotion). Groups allow several roles per member: this
+   * gives the new rank and takes away their other rank roles, and leaves the rest alone
+   * (Developer and other non-rank roles stay). Throws if they aren't in the group.
+   */
   async setRole(groupId: number, userId: number, roleId: number): Promise<void> {
     const m = await this.findMembership(groupId, userId);
     if (!m) throw new Error(`User ${userId} isn't in group ${groupId}.`);
-    // last line of defence: whatever asked for it, never change a developer's role or make someone one
     const roles = await this.listRoles(groupId);
-    const current = roles.find((r) => r.id === m.roleId);
     const next = roles.find((r) => r.id === roleId);
-    if (isDeveloperRole(current?.name)) throw new Error(`User ${userId} has a developer role (${current!.name}); the bot doesn't change those.`);
     if (isDeveloperRole(next?.name)) throw new Error(`The bot doesn't give out developer roles (${next!.name}).`);
-    await this.http.patch(`${OPEN_CLOUD}/cloud/v2/${m.path}`, {
-      auth: true,
-      body: { role: `groups/${groupId}/roles/${roleId}` },
-    });
+    const base = `${OPEN_CLOUD}/cloud/v2/${m.path}`;
+    const role = (id: number) => ({ role: `groups/${groupId}/roles/${id}` });
+    if (!m.roleIds.includes(roleId)) await this.http.post(`${base}:assignRole`, { auth: true, body: role(roleId) });
+    for (const id of m.roleIds) {
+      const held = roles.find((r) => r.id === id);
+      if (id === roleId || !held || !isRankRole(held)) continue;
+      await this.http.post(`${base}:unassignRole`, { auth: true, body: role(id) });
+    }
     this.rankCache.delete(userId);
   }
 }

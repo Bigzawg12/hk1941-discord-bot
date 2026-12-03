@@ -45,27 +45,30 @@ describe('GroupsClient', () => {
     ]);
   });
 
-  it('changes a role by patching the membership found for the user', async () => {
+  it('changes a rank: gives the new rank role, takes away other rank roles, keeps the rest', async () => {
     const { http: h, calls } = http([
-      ['GET', `/cloud/v2/groups/${ARMY}/memberships`, json({ groupMemberships: [{ path: `groups/${ARMY}/memberships/abc`, user: 'users/42', role: `groups/${ARMY}/roles/10` }] })],
+      ['GET', `/cloud/v2/groups/${ARMY}/memberships`, json({ groupMemberships: [{ path: `groups/${ARMY}/memberships/abc`, user: 'users/42', role: `groups/${ARMY}/roles/30`, roles: [`groups/${ARMY}/roles/30`, `groups/${ARMY}/roles/10`] }] })],
       ['GET', `/cloud/v2/groups/${ARMY}/roles`, json({ groupRoles: [{ id: '10', displayName: 'Private', rank: 2 }, { id: '20', displayName: 'Corporal', rank: 4 }, { id: '30', displayName: 'Lead Developer', rank: 250 }] })],
-      ['PATCH', `/cloud/v2/groups/${ARMY}/memberships/abc`, json({})],
+      ['POST', `/cloud/v2/groups/${ARMY}/memberships/abc:assignRole`, json({})],
+      ['POST', `/cloud/v2/groups/${ARMY}/memberships/abc:unassignRole`, json({})],
     ]);
     await new GroupsClient(h).setRole(ARMY, 42, 20);
     expect(new URL(calls[0]!.url).searchParams.get('filter')).toBe("user == 'users/42'");
-    const patch = calls.find((c) => c.method === 'PATCH')!;
-    expect(patch).toMatchObject({ body: { role: `groups/${ARMY}/roles/20` } });
-    expect(patch.headers['x-api-key']).toBe('test-open-cloud-key');
+    const posts = calls.filter((c) => c.method === 'POST').map((c) => [c.url.split(':').pop(), c.body]);
+    expect(posts).toEqual([
+      ['assignRole', { role: `groups/${ARMY}/roles/20` }],
+      ['unassignRole', { role: `groups/${ARMY}/roles/10` }],
+    ]);
+    expect(calls.find((c) => c.method === 'POST')!.headers['x-api-key']).toBe('test-open-cloud-key');
   });
 
-  it('never moves anyone into or out of a developer role', async () => {
-    const roles = () => ['GET', `/cloud/v2/groups/${ARMY}/roles`, json({ groupRoles: [{ id: '10', displayName: 'Private', rank: 2 }, { id: '30', displayName: 'Lead Developer', rank: 250 }] })] as Route;
-    const member = (role: number) => ['GET', `/cloud/v2/groups/${ARMY}/memberships`, json({ groupMemberships: [{ path: `groups/${ARMY}/memberships/abc`, user: 'users/42', role: `groups/${ARMY}/roles/${role}` }] })] as Route;
-    const out = http([member(30), roles()]);
-    await expect(new GroupsClient(out.http).setRole(ARMY, 42, 10)).rejects.toThrow(/developer/);
-    const into = http([member(10), roles()]);
-    await expect(new GroupsClient(into.http).setRole(ARMY, 42, 30)).rejects.toThrow(/developer/);
-    expect([...out.calls, ...into.calls].some((c) => c.method === 'PATCH')).toBe(false);
+  it('never gives out a developer role', async () => {
+    const { http: h, calls } = http([
+      ['GET', `/cloud/v2/groups/${ARMY}/memberships`, json({ groupMemberships: [{ path: `groups/${ARMY}/memberships/abc`, user: 'users/42', role: `groups/${ARMY}/roles/10` }] })],
+      ['GET', `/cloud/v2/groups/${ARMY}/roles`, json({ groupRoles: [{ id: '10', displayName: 'Private', rank: 2 }, { id: '30', displayName: 'Lead Developer', rank: 250 }] })],
+    ]);
+    await expect(new GroupsClient(h).setRole(ARMY, 42, 30)).rejects.toThrow(/developer/);
+    expect(calls.some((c) => c.method === 'POST')).toBe(false);
   });
 
   it('lists members holding a role', async () => {
