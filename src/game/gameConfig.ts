@@ -50,18 +50,20 @@ export interface RankRequirement {
 }
 
 /** Indexed by the CURRENT army group rank (ServiceConfig.Ranks). Officers are by selection, so it stops at CWO. */
+/** Matches the army group's ranks as of 2026-12-02 (1 BMQ … 9 Chief Warrant Officer; 10+ are officers). */
 export const RANKS: Record<number, RankRequirement> = {
   1: { next: 'Private', nextRank: 2, points: 20, trainings: 1 },
-  2: { next: 'Corporal', nextRank: 3, points: 120, trainings: 4 },
-  3: { next: 'Master Corporal', nextRank: 4, points: 260, trainings: 8 },
-  4: { next: 'Sergeant', nextRank: 5, points: 450, trainings: 12 },
-  5: { next: 'Warrant Officer', nextRank: 6, points: 700, trainings: 18 },
-  6: { next: 'Master Warrant Officer', nextRank: 7, points: 1000, trainings: 24 },
-  7: { next: 'Chief Warrant Officer', nextRank: 8, points: 1400, trainings: 30 },
+  2: { next: 'Lance Corporal', nextRank: 3, points: 90, trainings: 3 },
+  3: { next: 'Corporal', nextRank: 4, points: 190, trainings: 6 },
+  4: { next: 'Lance Sergeant', nextRank: 5, points: 320, trainings: 9 },
+  5: { next: 'Sergeant', nextRank: 6, points: 500, trainings: 13 },
+  6: { next: 'Staff Sergeant', nextRank: 7, points: 750, trainings: 18 },
+  7: { next: 'Warrant Officer', nextRank: 8, points: 1050, trainings: 24 },
+  8: { next: 'Chief Warrant Officer', nextRank: 9, points: 1400, trainings: 30 },
 };
 
 /** The name of each rank on the ladder, used when the group has no usable role there (empty, or a Developer role). */
-export const RANK_NAMES: Record<number, string> = { 1: 'BMQ', 8: 'Chief Warrant Officer' };
+export const RANK_NAMES: Record<number, string> = { 1: 'BMQ', 9: 'Chief Warrant Officer' };
 
 /** ServiceConfig.AdjustTier / AdjustCap */
 export const ADJUST_TIER = 2;

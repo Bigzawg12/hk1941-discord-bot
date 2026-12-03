@@ -32,7 +32,7 @@ const ROLES = [
   { id: '1', displayName: 'Recruit', rank: 1 },
   { id: '2', displayName: 'Private', rank: 2 },
   { id: '3', displayName: 'Corporal', rank: 3 },
-  { id: '9', displayName: 'Lieutenant', rank: 9 },
+  { id: '9', displayName: 'Lieutenant', rank: 10 },
   { id: '200', displayName: 'Developer', rank: 200 },
   { id: '255', displayName: 'Owner', rank: 255 },
 ];
@@ -77,7 +77,7 @@ async function start(over: { bannedUntil?: number; patchStatus?: number; env?: R
         `/cloud/v2/groups/${ARMY}/memberships/m99`,
         (_u, call) => (over.patchStatus ? json({ code: 'PERMISSION_DENIED', message: 'Insufficient permissions.' }, over.patchStatus) : (patches.push(call), json({}))),
       ],
-      ['GET', 'groups.roblox.com/v2/users/42/groups/roles', () => json({ data: [{ group: { id: ARMY }, role: { id: 9, name: 'Lieutenant', rank: 9 } }] })],
+      ['GET', 'groups.roblox.com/v2/users/42/groups/roles', () => json({ data: [{ group: { id: ARMY }, role: { id: 9, name: 'Lieutenant', rank: 10 } }] })],
       ['GET', 'groups.roblox.com/v2/users/99/groups/roles', () => json({ data: [{ group: { id: ARMY }, role: { id: 2, name: 'Private', rank: 2 } }, { group: { id: DIV }, role: { id: 51, name: 'Rifleman', rank: 1 } }] })],
       ['POST', 'users.roblox.com/v1/usernames/users', () => json({ data: [{ id: 99, name: 'Pte_Target', displayName: 'Target' }] })],
       ['POST', 'users.roblox.com/v1/users', () => json({ data: [{ id: 99, name: 'Pte_Target', displayName: 'Target' }] })],
@@ -158,7 +158,7 @@ describe('promotions', () => {
     const { req } = await start();
     const text = await (await req('/promotions?tab=progress&rank=2')).text();
     expect(text).toContain('Private → Corporal');
-    expect(text).toContain('<progress max="120" value="120">'); // capped at what's needed
+    expect(text).toContain('<progress max="90" value="90">'); // capped at what's needed
     expect(text).toContain('Ready');
   });
 
@@ -363,7 +363,7 @@ describe('point values and rank requirements', () => {
     const { req, post, writes, published, services } = await start();
     const page = await (await req('/promotions?tab=settings')).text();
     expect(page).toContain('name="p_capture" id="p_capture" value="4"');
-    expect(page).toContain('name="r_2_points" id="r_2_points" value="120"');
+    expect(page).toContain('name="r_2_points" id="r_2_points" value="90"');
     const form: Record<string, string> = { action: 'settings' };
     for (const [k, v] of Object.entries(POINTS)) form[`p_${k}`] = String(v);
     for (const [k, v] of Object.entries(RANKS)) {
@@ -376,7 +376,7 @@ describe('point values and rank requirements', () => {
     expect(writes).toHaveLength(1);
     expect(writes[0]!.url).toContain('entryKey=HK1941_Config%2Fservice');
     expect(writes[0]!.headers['content-md5']).toMatch(/==$/);
-    expect(writes[0]!.body).toMatchObject({ v: 1, points: { trainingAttended: 20 }, ranks: { 2: { points: 500, trainings: 4 } }, by: 'The Owner' });
+    expect(writes[0]!.body).toMatchObject({ v: 1, points: { trainingAttended: 20 }, ranks: { 2: { points: 500, trainings: 3 } }, by: 'The Owner' });
     expect(published[0]!.url).toContain('/topics/HK1941Config');
     expect(POINTS.trainingAttended).toBe(20);
     expect(RANKS[2]!.points).toBe(500);
@@ -388,7 +388,7 @@ describe('point values and rank requirements', () => {
     await services.serviceSettings.load();
     expect(RANKS[2]!.points).toBe(500);
     await post('/promotions', { action: 'settings-reset' });
-    expect(RANKS[2]!.points).toBe(120);
+    expect(RANKS[2]!.points).toBe(90);
   });
 });
 
@@ -500,7 +500,7 @@ describe('dashboard access levels', () => {
     const { as, post, services, patches } = await start();
     await services.links.linkVerified(OFFICER, { id: 42, name: 'Lt_Officer' }, 'manual');
     await setRole(post, 'officer', { armyRank: 9, perms: ['view', 'rank.change'] });
-    await post(`/groups/${ARMY}`, { action: 'settings', managerRank: '9' }); // Lieutenants and up manage the army group
+    await post(`/groups/${ARMY}`, { action: 'settings', managerRank: '10' }); // Lieutenants and up manage the army group
     const lt = await as(OFFICER);
     await lt.post('/members/99', { action: 'rank', roleId: '3', expectRoleId: '2' });
     expect(patches).toHaveLength(1);
@@ -806,11 +806,11 @@ describe('binding ranks to Discord roles by name', () => {
       r_1: 'create',
       r_2: '700000000000000002',
       r_3: '700000000000000003',
-      r_9: '700000000000000001',
+      r_10: '700000000000000001',
     });
     const binds = (await services.guilds.get(IDS.guild)).rankBinds ?? [];
     expect(binds.map((b) => [b.roleId, b.min]).sort()).toEqual([
-      ['700000000000000001', 9],
+      ['700000000000000001', 10],
       ['700000000000000002', 2],
       ['700000000000000003', 3],
       ['700000000000000099', 1],
@@ -862,9 +862,9 @@ describe('roles that cover several ranks', () => {
     guild.roles.cache.set('700000000000000006', { id: '700000000000000006', name: 'Personnel', position: 10, managed: false });
     const page = await (await req(`/servers/${IDS.guild}?tab=binds&auto=${ARMY}`)).text();
     const rows = page.slice(page.indexOf('Roles for several ranks'));
-    // officers: above the points ladder (Lieutenant, 9); enlisted: Recruit (1) to Corporal (3) in this test group
+    // officers: above the points ladder (Lieutenant, 10); enlisted: Recruit (1) to Corporal (3) in this test group
     expect(rows).toMatch(/name="c_0_role"[\s\S]*?value="700000000000000005" selected/);
-    expect(rows).toMatch(/name="c_0_min"[\s\S]*?value="9" selected/);
+    expect(rows).toMatch(/name="c_0_min"[\s\S]*?value="10" selected/);
     expect(rows).toMatch(/name="c_1_role"[\s\S]*?value="700000000000000006" selected/);
     expect(rows).toMatch(/name="c_1_max"[\s\S]*?value="3" selected/);
     await post(`/servers/${IDS.guild}`, {
@@ -872,8 +872,8 @@ describe('roles that cover several ranks', () => {
       tab: 'binds',
       groupId: String(ARMY),
       c_0_role: '700000000000000005',
-      c_0_min: '9',
-      c_0_max: '9',
+      c_0_min: '10',
+      c_0_max: '10',
       c_1_role: '700000000000000006',
       c_1_min: '1',
       c_1_max: '3',
@@ -881,7 +881,7 @@ describe('roles that cover several ranks', () => {
     const binds = (await services.guilds.get(IDS.guild)).rankBinds ?? [];
     expect(binds).toEqual(
       expect.arrayContaining([
-        { roleId: '700000000000000005', groupId: ARMY, min: 9, max: 9 },
+        { roleId: '700000000000000005', groupId: ARMY, min: 10, max: 10 },
         { roleId: '700000000000000006', groupId: ARMY, min: 1, max: 3 },
       ]),
     );

@@ -29,14 +29,14 @@ describe('points (port of ServiceServer.computePoints)', () => {
   });
 
   it('checks the next-rank requirements by current army rank', () => {
-    expect(standing(p, 2)).toMatchObject({ points: 203, eligible: true, next: { next: 'Corporal', points: 120, trainings: 4 } });
-    expect(standing(p, 3)).toMatchObject({ eligible: false, next: { next: 'Master Corporal' } });
+    expect(standing(p, 2)).toMatchObject({ points: 203, eligible: true, next: { next: 'Lance Corporal', points: 90, trainings: 3 } });
+    expect(standing(p, 3)).toMatchObject({ eligible: false, next: { next: 'Corporal' } });
     expect(standing(p, 0).next?.next).toBe('Private'); // not in the group: same as rank 1
     expect(standing(p, 9)).toMatchObject({ next: null, eligible: false }); // officers: by selection
   });
 
   it('needs the trainings as well as the points', () => {
-    const q = normalizeProfile({ ...SAMPLE_PROFILE, training: { ...SAMPLE_PROFILE.training, attended: 3 } });
+    const q = normalizeProfile({ ...SAMPLE_PROFILE, training: { ...SAMPLE_PROFILE.training, attended: 2 } });
     expect(standing(q, 2).eligible).toBe(false);
   });
 
