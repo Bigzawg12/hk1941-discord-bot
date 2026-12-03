@@ -48,12 +48,24 @@ describe('GroupsClient', () => {
   it('changes a role by patching the membership found for the user', async () => {
     const { http: h, calls } = http([
       ['GET', `/cloud/v2/groups/${ARMY}/memberships`, json({ groupMemberships: [{ path: `groups/${ARMY}/memberships/abc`, user: 'users/42', role: `groups/${ARMY}/roles/10` }] })],
+      ['GET', `/cloud/v2/groups/${ARMY}/roles`, json({ groupRoles: [{ id: '10', displayName: 'Private', rank: 2 }, { id: '20', displayName: 'Corporal', rank: 4 }, { id: '30', displayName: 'Lead Developer', rank: 250 }] })],
       ['PATCH', `/cloud/v2/groups/${ARMY}/memberships/abc`, json({})],
     ]);
     await new GroupsClient(h).setRole(ARMY, 42, 20);
     expect(new URL(calls[0]!.url).searchParams.get('filter')).toBe("user == 'users/42'");
-    expect(calls[1]).toMatchObject({ method: 'PATCH', body: { role: `groups/${ARMY}/roles/20` } });
-    expect(calls[1]!.headers['x-api-key']).toBe('test-open-cloud-key');
+    const patch = calls.find((c) => c.method === 'PATCH')!;
+    expect(patch).toMatchObject({ body: { role: `groups/${ARMY}/roles/20` } });
+    expect(patch.headers['x-api-key']).toBe('test-open-cloud-key');
+  });
+
+  it('never moves anyone into or out of a developer role', async () => {
+    const roles = () => ['GET', `/cloud/v2/groups/${ARMY}/roles`, json({ groupRoles: [{ id: '10', displayName: 'Private', rank: 2 }, { id: '30', displayName: 'Lead Developer', rank: 250 }] })] as Route;
+    const member = (role: number) => ['GET', `/cloud/v2/groups/${ARMY}/memberships`, json({ groupMemberships: [{ path: `groups/${ARMY}/memberships/abc`, user: 'users/42', role: `groups/${ARMY}/roles/${role}` }] })] as Route;
+    const out = http([member(30), roles()]);
+    await expect(new GroupsClient(out.http).setRole(ARMY, 42, 10)).rejects.toThrow(/developer/);
+    const into = http([member(10), roles()]);
+    await expect(new GroupsClient(into.http).setRole(ARMY, 42, 30)).rejects.toThrow(/developer/);
+    expect([...out.calls, ...into.calls].some((c) => c.method === 'PATCH')).toBe(false);
   });
 
   it('lists members holding a role', async () => {

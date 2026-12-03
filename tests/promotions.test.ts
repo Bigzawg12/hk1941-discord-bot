@@ -48,7 +48,7 @@ afterEach(async () => {
   await Promise.all(open.splice(0).map((d) => d.close()));
 });
 
-async function start(over: { bannedUntil?: number; patchStatus?: number; env?: Record<string, string> } = {}) {
+async function start(over: { bannedUntil?: number; patchStatus?: number; env?: Record<string, string>; memberRoleId?: number } = {}) {
   const patches: Call[] = [];
   const writes: Call[] = [];
   const published: Call[] = [];
@@ -69,7 +69,9 @@ async function start(over: { bannedUntil?: number; patchStatus?: number; env?: R
         `/cloud/v2/groups/${ARMY}/memberships`,
         (url) => {
           const f = url.searchParams.get('filter') ?? '';
-          return json({ groupMemberships: !f || f.includes('roles/2') || f.includes('users/99') ? [MEMBERSHIP] : [] });
+          const m = over.memberRoleId ? { ...MEMBERSHIP, role: `groups/${ARMY}/roles/${over.memberRoleId}` } : MEMBERSHIP;
+          if (f.includes('users/42')) return json({ groupMemberships: [{ path: `groups/${ARMY}/memberships/m42`, user: 'users/42', role: `groups/${ARMY}/roles/9` }] });
+          return json({ groupMemberships: !f || f.includes(m.role) || f.includes('users/99') ? [m] : [] });
         },
       ],
       [
@@ -1161,6 +1163,14 @@ describe('ranks that are never given out', () => {
     const { assignable } = await import('../src/game/promotions.js');
     const roles = ['Developer', 'Deveoper', 'Developers', 'Dev', 'Private', 'Corporal'].map((name, i) => ({ id: i + 1, name, rank: i + 1 }));
     expect(assignable(roles).map((r) => r.name)).toEqual(['Private', 'Corporal']);
+  });
+
+  it('never moves a developer out of their role, even when the public API shows a stand-in rank', async () => {
+    // Open Cloud says Developer (200); the public API says Private
+    const { req, post, patches } = await start({ memberRoleId: 200 });
+    await post('/members/99', { action: 'rank', roleId: '3', expectRoleId: '200' });
+    expect(patches).toHaveLength(0);
+    expect(await (await req('/members/99')).text()).toContain('Developer ranks are left alone');
   });
 });
 

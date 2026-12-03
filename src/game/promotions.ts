@@ -3,7 +3,7 @@ import { dirname } from 'node:path';
 import type { Client } from 'discord.js';
 import { syncEverywhere } from '../linking/memberSync.js';
 import { Tier } from '../permissions/tiers.js';
-import type { GroupRole, UserRank } from '../roblox/groups.js';
+import { DEVELOPER_ROLE, isDeveloperRole, type GroupRole, type UserRank } from '../roblox/groups.js';
 import type { RobloxUser } from '../roblox/users.js';
 import type { Services } from '../types.js';
 import { mapLimit } from '../util/cache.js';
@@ -156,7 +156,7 @@ export function nextRole(roles: GroupRole[], rank: number): GroupRole | undefine
 }
 
 /** Roles that exist in the groups but are never given out (staff-only roles): Developer, also misspelt (Deveoper, Dev). */
-export const NOT_OBTAINABLE = /^\s*dev[a-z]*\s*$/i;
+export const NOT_OBTAINABLE = DEVELOPER_ROLE;
 
 /** Ranks anyone may be given here: in the group, not guest (0), not owner (255), not Developer. */
 export const assignable = (roles: GroupRole[]) =>
@@ -232,6 +232,7 @@ export async function changeRank(
   if (!to) throw new UserFacingError('That rank no longer exists, or can’t be given out.');
   const from = await services.groups.rankIn(group, opts.userId, { fresh: true });
   if (from.rank === 0) throw new UserFacingError('They aren’t in the army group. They need to join it first.');
+  if (isDeveloperRole(from.roleName)) throw new UserFacingError(`They’re ${from.roleName}. Developer ranks are left alone: change them on the Roblox group page if needed.`);
   if (opts.expectRoleId !== undefined && from.roleId !== opts.expectRoleId) {
     throw new UserFacingError(`Their rank changed in the meantime (now ${from.roleName}). Check again before changing it.`);
   }

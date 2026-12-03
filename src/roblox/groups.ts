@@ -71,6 +71,10 @@ export interface GroupMember {
   joinedAt?: number;
 }
 
+/** Developer roles ("Developer", "Lead Developer", "Dev"...): the bot never moves anyone into or out of one. */
+export const DEVELOPER_ROLE = /\bdev[a-z]*\b/i;
+export const isDeveloperRole = (name: string | undefined): boolean => DEVELOPER_ROLE.test(name ?? '');
+
 const lastNumber = (s: string | undefined): number => {
   const m = /(\d+)\s*$/.exec(s ?? '');
   return m ? Number(m[1]) : 0;
@@ -98,8 +102,23 @@ export class GroupsClient {
     });
   }
 
-  /** The user's rank in one group; rank 0 / "Guest" when they aren't a member. */
+  /**
+   * The user's rank in one group; rank 0 / "Guest" when they aren't a member. With `fresh`
+   * (checks before a rank change) it asks Open Cloud first, the same source as the member lists:
+   * the public API can disagree, e.g. showing a stand-in "Personnel" role (id 12884901889) for
+   * someone Open Cloud has as Developer. Falls back to the public API if Open Cloud can't answer.
+   */
   async rankIn(groupId: number, userId: number, opts?: { fresh?: boolean }): Promise<UserRank> {
+    if (opts?.fresh) {
+      try {
+        const m = await this.findMembership(groupId, userId);
+        if (!m) return { groupId, rank: 0, roleId: 0, roleName: 'Guest' };
+        const role = (await this.listRoles(groupId)).find((r) => r.id === m.roleId);
+        if (role) return { groupId, rank: role.rank, roleId: role.id, roleName: role.name };
+      } catch {
+        // no key, no access to this group, or Roblox is down: use the public API below
+      }
+    }
     const all = await this.userRanks(userId, opts);
     return all.find((g) => g.groupId === groupId) ?? { groupId, rank: 0, roleId: 0, roleName: 'Guest' };
   }
@@ -134,7 +153,7 @@ export class GroupsClient {
       auth: true,
       query: { maxPageSize: 10, filter: `user == 'users/${userId}'` },
     });
-    const m = res.data?.groupMemberships?.[0];
+    const m = res.data?.groupMemberships?.find((x) => lastNumber(x.user) === userId);
     if (!m?.path) return null;
     return { path: m.path, userId: lastNumber(m.user), roleId: lastNumber(m.role) };
   }
@@ -241,6 +260,12 @@ export class GroupsClient {
   async setRole(groupId: number, userId: number, roleId: number): Promise<void> {
     const m = await this.findMembership(groupId, userId);
     if (!m) throw new Error(`User ${userId} isn't in group ${groupId}.`);
+    // last line of defence: whatever asked for it, never change a developer's role or make someone one
+    const roles = await this.listRoles(groupId);
+    const current = roles.find((r) => r.id === m.roleId);
+    const next = roles.find((r) => r.id === roleId);
+    if (isDeveloperRole(current?.name)) throw new Error(`User ${userId} has a developer role (${current!.name}); the bot doesn't change those.`);
+    if (isDeveloperRole(next?.name)) throw new Error(`The bot doesn't give out developer roles (${next!.name}).`);
     await this.http.patch(`${OPEN_CLOUD}/cloud/v2/${m.path}`, {
       auth: true,
       body: { role: `groups/${groupId}/roles/${roleId}` },
