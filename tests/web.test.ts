@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { loadConfig } from '../src/config.js';
 import { createDashboard } from '../src/web/server.js';
+import { checkPasscode, hashPasscode, PasscodeLimiter } from '../src/web/passcode.js';
 import { fakeClient, IDS, testServices } from './helpers/fixtures.js';
 import { json } from './helpers/mockFetch.js';
 import { fakeGuild } from './helpers/guild.js';
@@ -33,7 +34,7 @@ afterEach(async () => {
   await Promise.all(open.splice(0).map((d) => d.close()));
 });
 
-async function start(who = { id: ADMIN }) {
+async function start(who = { id: ADMIN }, env: Record<string, string> = {}) {
   const { services } = testServices(
     [
       ['GET', 'memory-store/sorted-maps/HK1941_Servers/items', json({ memoryStoreSortedMapItems: [] })],
@@ -49,7 +50,7 @@ async function start(who = { id: ADMIN }) {
         return { status: 404, json: { error: 'NOT_FOUND' } };
       }],
     ],
-    WEB_ENV,
+    { ...WEB_ENV, ...env },
   );
   const fc = fakeClient();
   const { guild } = fakeGuild();
@@ -85,6 +86,76 @@ describe('admin dashboard', () => {
     expect(on).toMatchObject({ enabled: true, host: '127.0.0.1', port: 8080, publicUrl: 'http://localhost:8080', adminIds: [ADMIN] });
     expect(() => loadConfig({ ...base, OWNER_DISCORD_IDS: '', TIER_FROM_ROBLOX_RANK: 'true', DISCORD_CLIENT_SECRET: 's', SESSION_SECRET: 'y'.repeat(32) })).toThrow(/DASHBOARD_ADMIN_IDS/);
     expect(() => loadConfig({ ...base, SESSION_SECRET: 'short' })).toThrow(/SESSION_SECRET/);
+  });
+
+  describe('passcode sign-in', () => {
+    const CODE = 'correct horse battery staple 1941';
+    let HASH = '';
+    const passEnv = () => ({ PASSCODE_HASH: HASH, PASSCODE_ACTS_AS: ADMIN });
+
+    it('hashes and checks passcodes, and locks after five wrong tries', async () => {
+      HASH = await hashPasscode(CODE);
+      expect(HASH).toMatch(/^scrypt:\d+:\d+:\d+:/);
+      expect(HASH).not.toContain('$');
+      expect(await checkPasscode(CODE, HASH)).toBe(true);
+      expect(await checkPasscode(`${CODE}x`, HASH)).toBe(false);
+      expect(await checkPasscode(CODE, 'nonsense')).toBe(false);
+      let t = 0;
+      const lim = new PasscodeLimiter(() => t);
+      for (let i = 0; i < 4; i++) lim.failed();
+      expect(lim.locked()).toBe(0);
+      lim.failed();
+      expect(lim.locked()).toBe(15 * 60_000);
+      t += 15 * 60_000;
+      expect(lim.locked()).toBe(0);
+    });
+
+    it('needs a real hash and an owner to act as', () => {
+      const base = { DISCORD_TOKEN: 't', DISCORD_CLIENT_ID: IDS.client, HK_OPEN_CLOUD_KEY: 'k', OWNER_DISCORD_IDS: ADMIN, DISCORD_CLIENT_SECRET: 's', SESSION_SECRET: 'y'.repeat(32) };
+      expect(loadConfig(base).web.passcode).toBeUndefined();
+      expect(loadConfig({ ...base, ...passEnv() }).web.passcode).toEqual({ hash: HASH, actsAs: ADMIN });
+      expect(() => loadConfig({ ...base, PASSCODE_HASH: 'hunter2', PASSCODE_ACTS_AS: ADMIN })).toThrow(/PASSCODE_HASH/);
+      expect(() => loadConfig({ ...base, PASSCODE_HASH: HASH })).toThrow(/PASSCODE_ACTS_AS/);
+      expect(() => loadConfig({ ...base, PASSCODE_HASH: HASH, PASSCODE_ACTS_AS: '999999999999999999' })).toThrow(/owners/);
+    });
+
+    it('is hidden when off', async () => {
+      const { req, csrf, post } = await start();
+      expect(await (await req('/login')).text()).not.toContain('Use a passcode');
+      await post('/auth/passcode', { _csrf: await csrf('/login'), passcode: CODE });
+      const home = await req('/');
+      expect(home.status).toBe(303);
+      expect(home.headers.get('location')).toBe('/login');
+    });
+
+    it('signs in as Claude with the owner’s access, and audits it', async () => {
+      const { req, csrf, post, services } = await start(undefined, passEnv());
+      const login = await (await req('/login')).text();
+      expect(login).toContain('Use a passcode');
+      const token = /name="_csrf" value="([^"]+)"/.exec(login)![1]!;
+      expect((await post('/auth/passcode', { passcode: CODE })).status).toBe(403); // no CSRF token
+      const bad = await post('/auth/passcode', { _csrf: token, passcode: 'wrong' });
+      expect(bad.headers.get('location')).toBe('/login');
+      expect(await (await req('/login')).text()).toContain('That passcode isn’t right.');
+      const good = await post('/auth/passcode', { _csrf: await csrf('/login'), passcode: CODE });
+      expect(good.status).toBe(303);
+      expect(good.headers.get('location')).toBe('/');
+      const home = await (await req('/')).text();
+      expect(home).toContain('Claude');
+      const t2 = await csrf('/');
+      await post('/theme', { _csrf: t2, theme: 'light', back: '/' });
+      const audit = await services.audit.list();
+      expect(audit.find((e) => e.action === 'Dashboard passcode sign-in')).toMatchObject({ actorId: ADMIN, actorName: 'Claude (dashboard)' });
+      expect(audit.find((e) => e.action === 'Dashboard passcode sign-in failed')).toMatchObject({ ok: false });
+    });
+
+    it('stops taking passcodes after five wrong ones', async () => {
+      const { req, csrf, post } = await start(undefined, passEnv());
+      for (let i = 0; i < 5; i++) await post('/auth/passcode', { _csrf: await csrf('/login'), passcode: `wrong ${i}` });
+      const res = await post('/auth/passcode', { _csrf: await csrf('/login'), passcode: CODE });
+      expect(res.headers.get('location')).toBe('/login');
+      expect(await (await req('/login')).text()).toContain('Too many wrong passcodes');
+    });
   });
 
   it('sends visitors to sign in, with safe headers', async () => {

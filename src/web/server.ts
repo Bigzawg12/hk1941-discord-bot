@@ -28,6 +28,7 @@ import { DEFAULT_TICKET_SETTINGS, parseTopics, ticketNo, topicsToText, type Tick
 import { closeTicket } from '../tickets/tickets.js';
 import { describeForget, forgetPerson } from '../privacy/forget.js';
 import { privacyBody, termsBody } from './legal.js';
+import { checkPasscode, PasscodeLimiter } from './passcode.js';
 import {
   collapseText,
   COLOUR_CHOICES,
@@ -236,6 +237,7 @@ export function createDashboard(deps: DashboardDeps) {
     redirectUri: `${cfg.publicUrl}/auth/discord/callback`,
     fetch: deps.fetch ?? ((i, init) => fetch(i, init)),
   });
+  const passcodeLimit = new PasscodeLimiter(now);
   const accessStore = new AccessStore(deps.accessFile === undefined ? join(services.config.dataDir, 'dashboard-access.json') : deps.accessFile);
   const warnings = new WarningStore(deps.warningsFile === undefined ? join(services.config.dataDir, 'inactivity-warnings.json') : deps.warningsFile);
   const reportStore = new ReportStore(deps.reportFile === undefined ? join(services.config.dataDir, 'weekly-report.json') : deps.reportFile);
@@ -447,6 +449,15 @@ export function createDashboard(deps: DashboardDeps) {
             : html`<p class="muted">Sign in with your Discord account to continue.</p>`
         }
         <a class="btn" href="/auth/discord">Sign in with Discord</a>
+        ${
+          cfg.passcode
+            ? html`<details class="login-code"><summary>Use a passcode</summary>
+              <form method="post" action="/auth/passcode">${csrfField(s)}
+                <input id="passcode" name="passcode" aria-label="Passcode" type="password" autocomplete="current-password" required maxlength="1024" placeholder="Passcode">
+                <button class="secondary">Sign in</button>
+              </form></details>`
+            : ''
+        }
         <p class="login-legal"><a href="/privacy">Privacy</a> · <a href="/terms">Terms</a></p>
       </div></div>`,
     });
@@ -4603,6 +4614,26 @@ export function createDashboard(deps: DashboardDeps) {
       throw new SignedIn(user, want.next, { ...check, at: now() });
     }
     if (path === '/logout' && r.method === 'POST') throw new SignedOut();
+    if (path === '/auth/passcode' && r.method === 'POST' && cfg.passcode) {
+      const wait = passcodeLimit.locked();
+      if (wait) {
+        flash(s, 'bad', `Too many wrong passcodes. Try again in ${Math.ceil(wait / 60_000)} minutes.`);
+        return new Redirect('/login');
+      }
+      if (!(await checkPasscode(r.form.passcode ?? '', cfg.passcode.hash))) {
+        passcodeLimit.failed();
+        services.logger.warn('dashboard passcode sign-in: wrong passcode');
+        await services.audit.record({ actorId: '0', actorName: 'Passcode sign-in', action: 'Dashboard passcode sign-in failed', detail: 'Wrong passcode', ok: false });
+        flash(s, 'bad', 'That passcode isn’t right.');
+        return new Redirect('/login');
+      }
+      passcodeLimit.succeeded();
+      const user = { id: cfg.passcode.actsAs, username: 'Claude', globalName: 'Claude', avatar: null };
+      const check = await checkAccess(services, accessStore, user.id, cfg.adminIds);
+      if (!check.perms.includes('view')) return loginPage(s, check.why);
+      await services.audit.record({ actorId: user.id, actorName: 'Claude (dashboard)', action: 'Dashboard passcode sign-in', detail: 'Signed in with the passcode', ok: true });
+      throw new SignedIn(user, s.oauth?.next, { ...check, at: now() });
+    }
 
     if (!s.user) {
       // remember where they were going, but only real pages (not /favicon.ico and friends)

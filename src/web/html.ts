@@ -619,6 +619,10 @@ fieldset.group-picks .check{margin:0}
 .legal li{margin:0 0 8px}
 .legal a{color:var(--link)}
 .login-legal{margin:18px 0 0;font-size:.82rem;color:var(--muted)}
+.login-code{margin:16px 0 0;font-size:.88rem}
+.login-code summary{cursor:pointer;color:var(--muted)}
+.login-code form{display:flex;gap:8px;margin-top:10px}
+.login-code input{flex:1;min-width:0}
 .login-legal a{color:var(--muted)}
 @media (max-width:720px){.pub-hero{padding:40px 0 32px}.pub-hero .pub-wrap{grid-template-columns:1fr}.pub-crest{width:110px;height:110px;order:-1}.pub-hero h1{font-size:1.8rem}.pub-events li{grid-template-columns:1fr;gap:6px}.pub-wrap{padding:0 16px}}
 .next-need{margin:6px 0 0;color:var(--ink-2)}

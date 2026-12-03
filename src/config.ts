@@ -1,3 +1,4 @@
+import { isPasscodeHash } from './web/passcode.js';
 import { z } from 'zod';
 import { ConfigError } from './util/errors.js';
 
@@ -74,6 +75,8 @@ export interface BotConfig {
     sessionSecret?: string;
     /** Discord user IDs allowed in (DASHBOARD_ADMIN_IDS, else OWNER_DISCORD_IDS) */
     adminIds: string[];
+    /** the passcode sign-in (PASSCODE_HASH): signs in as "Claude" with PASSCODE_ACTS_AS's access */
+    passcode?: { hash: string; actsAs: string };
   };
   events: {
     /** keep in-game events, each server's Events tab and its event channel in step */
@@ -223,6 +226,8 @@ const schema = z.object({
   DISCORD_CLIENT_SECRET: optionalString,
   SESSION_SECRET: optionalString,
   DASHBOARD_ADMIN_IDS: snowflakeList,
+  PASSCODE_HASH: optionalString,
+  PASSCODE_ACTS_AS: optionalSnowflake,
 
   GAME_VERIFY: bool(true),
   VERIFY_MAP: z.preprocess(blankToUndefined, z.string().regex(/^[\w-]{1,80}$/).default('HK1941_Verify')),
@@ -267,6 +272,11 @@ export function loadConfig(env: Env, mode: ConfigMode = 'bot'): BotConfig {
   const adminIds = e.DASHBOARD_ADMIN_IDS.length ? e.DASHBOARD_ADMIN_IDS : e.OWNER_DISCORD_IDS;
   if (mode === 'bot' && e.WEB && e.DISCORD_CLIENT_SECRET && e.SESSION_SECRET && !adminIds.length) {
     problems.push('DASHBOARD_ADMIN_IDS: list the Discord user IDs allowed into the dashboard (or set OWNER_DISCORD_IDS)');
+  }
+  if (e.PASSCODE_HASH) {
+    if (!isPasscodeHash(e.PASSCODE_HASH)) problems.push('PASSCODE_HASH: make it with `npm run passcode-hash` and paste the whole line');
+    if (!e.PASSCODE_ACTS_AS) problems.push('PASSCODE_ACTS_AS: the Discord ID of the owner whose access the passcode sign-in uses');
+    else if (!adminIds.includes(e.PASSCODE_ACTS_AS)) problems.push('PASSCODE_ACTS_AS: must be one of the dashboard owners (DASHBOARD_ADMIN_IDS)');
   }
   if (problems.length) throw new ConfigError(problems);
   const publicUrl = (e.PUBLIC_URL ?? `http://localhost:${e.WEB_PORT}`).replace(/\/+$/, '');
@@ -327,6 +337,7 @@ export function loadConfig(env: Env, mode: ConfigMode = 'bot'): BotConfig {
       discordClientSecret: e.DISCORD_CLIENT_SECRET,
       sessionSecret: e.SESSION_SECRET,
       adminIds,
+      passcode: e.PASSCODE_HASH && e.PASSCODE_ACTS_AS ? { hash: e.PASSCODE_HASH, actsAs: e.PASSCODE_ACTS_AS } : undefined,
     },
     events: {
       sync: e.EVENT_SYNC,
